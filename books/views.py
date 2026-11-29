@@ -4175,7 +4175,7 @@ def _mall_level_maps():
     return result
 
 
-def _acc_add(acc, key, product, d, cost):
+def _acc_add(acc, key, product, d, cost, paid=None, qty=None, refund=None):
     a = acc.setdefault(key, {
         'name': key, 'goods': set(), 'orders': set(), 'detail_cnt': 0,
         'qty': 0.0, 'paid': 0.0, 'refund': 0.0, 'cost': 0.0,
@@ -4183,9 +4183,9 @@ def _acc_add(acc, key, product, d, cost):
     a['detail_cnt'] += 1
     a['goods'].add((product.goods_id if product else '') or d['goods_id'] or '')
     a['orders'].add(d['order_id'])
-    a['qty'] += float(d['qty'] or 0)
-    a['paid'] += float(d['paid_amount'] or 0)
-    a['refund'] += float(d['refund_amount'] or 0)
+    a['qty'] += float(qty if qty is not None else (d['qty'] or 0))
+    a['paid'] += float(paid if paid is not None else (d['paid_amount'] or 0))
+    a['refund'] += float(refund if refund is not None else (d['refund_amount'] or 0))
     a['cost'] += cost
 
 
@@ -4222,8 +4222,9 @@ def _build_product_analytics(request):
     filters = _product_filters(request)
     orders_qs = _product_orders(request, filters)
     shop_map = {x['id']: (x['shop_name'] or '') for x in orders_qs.values('id', 'shop_name')}
-    cost_map = {x['id']: (float(x['cost_amount'] or 0), float(x['paid_amount'] or 0))
-                for x in orders_qs.values('id', 'cost_amount', 'paid_amount')}
+    cost_map = {x['id']: (float(x['cost_amount'] or 0), float(x['paid_amount'] or 0),
+                           float(x['refund_amount'] or 0))
+                for x in orders_qs.values('id', 'cost_amount', 'paid_amount', 'refund_amount')}
 
     products = list(ShopProduct.objects.select_related('mall_category', 'region_category'))
     by_key = {p.match_key: p for p in products}
@@ -4242,9 +4243,14 @@ def _build_product_analytics(request):
     matched = 0
     unmatched_cnt = 0
 
-    details = OrderDetail.objects.filter(order_id__in=orders_qs.values('id')).values(
+    detail_base = OrderDetail.objects.filter(order_id__in=orders_qs.values('id'))
+    detail_stats = {
+        x['order_id']: x for x in detail_base.values('order_id').annotate(
+            sub=Sum('subtotal'), qty=Sum('qty'), paid=Sum('paid_amount'))
+    }
+    details = detail_base.values(
         'order_id', 'goods_id', 'sku_id', 'sku', 'goods_name',
-        'qty', 'paid_amount', 'refund_amount')
+        'qty', 'subtotal', 'paid_amount', 'refund_amount')
     for d in details.iterator(chunk_size=2000):
         goods_id = d['goods_id'] or ''
         key = goods_id
@@ -4253,8 +4259,21 @@ def _build_product_analytics(request):
         product = by_key.get(key)
         if product is None and not goods_id:
             product = by_name.get((d['goods_name'] or '').strip())
-        cost, order_paid = cost_map.get(d['order_id'], (0.0, 0.0))
+        cost, order_paid, order_refund = cost_map.get(d['order_id'], (0.0, 0.0, 0.0))
+        qty = float(d['qty'] or 0)
+        sub = float(d['subtotal'] or 0)
         paid = float(d['paid_amount'] or 0)
+        refund = float(d['refund_amount'] or 0)
+        st = detail_stats.get(d['order_id']) or {}
+        st_sub = float(st.get('sub') or 0)
+        st_qty = float(st.get('qty') or 0)
+        denom = st_sub if st_sub > 0 else st_qty
+        numer = sub if st_sub > 0 else qty
+        # 汇总 CSV 导入的明细没有逐项金额：按小计/数量把订单级金额分摊到明细
+        if paid == 0 and order_paid > 0 and denom > 0:
+            paid = order_paid * numer / denom
+        if refund == 0 and order_refund > 0 and denom > 0:
+            refund = order_refund * numer / denom
         allocated = (cost * paid / order_paid) if order_paid > 0 else 0.0
 
         if product:
@@ -4276,9 +4295,9 @@ def _build_product_analytics(request):
             else:
                 lv = mall_levels.get(product.mall_category_id) if product.mall_category_id else None
                 cat_key = (lv or {}).get(int(level)) or '未分类'
-            _acc_add(cat_acc, cat_key, product, d, allocated)
+            _acc_add(cat_acc, cat_key, product, d, allocated, paid=paid, qty=qty, refund=refund)
         elif view == 'product' and product:
-            _acc_add(prod_acc, product.pk, product, d, allocated)
+            _acc_add(prod_acc, product.pk, product, d, allocated, paid=paid, qty=qty, refund=refund)
         elif view == 'region':
             if group_by == 'shop':
                 key = shop_map.get(d['order_id']) or '未分类'
@@ -4286,7 +4305,7 @@ def _build_product_analytics(request):
                 key = (product.brand_id if product else '') or '未分类'
             else:
                 key = (product.region_category.root_name if product and product.region_category_id else '') or '未分类'
-            _acc_add(region_acc, key, product, d, allocated)
+            _acc_add(region_acc, key, product, d, allocated, paid=paid, qty=qty, refund=refund)
 
     extra = {'level': level, 'group_by': group_by, 'matched': matched,
              'unmatched': unmatched_cnt, 'unmatched_rows': unmatched,

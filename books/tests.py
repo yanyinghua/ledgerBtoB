@@ -4770,6 +4770,20 @@ class ProductAnalyticsTest(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertNotContains(resp, '薯片')
 
+    def test_order_amount_allocated_when_detail_paid_missing(self):
+        self.order.refund_amount = 10
+        self.order.save(update_fields=['refund_amount'])
+        OrderDetail.objects.filter(order=self.order).update(paid_amount=0, refund_amount=0)
+        resp = self.client.get('/analytics/products/', {'view': 'category'})
+        self.assertEqual(resp.status_code, 200)
+        rows = {r['name']: r for r in resp.context['rows']}
+        self.assertAlmostEqual(rows['食品']['paid'], 60.0)
+        self.assertAlmostEqual(rows['未分类']['paid'], 40.0)
+        self.assertAlmostEqual(rows['食品']['refund'], 6.0)
+        self.assertAlmostEqual(rows['未分类']['refund'], 4.0)
+        self.assertAlmostEqual(resp.context['totals']['paid'], 100.0)
+        self.assertAlmostEqual(resp.context['totals']['profit'], 40.0)
+
     def test_name_fallback_for_summary_details(self):
         OrderDetail.objects.create(
             order=self.order, goods_id='', sku='', goods_name='薯片',
