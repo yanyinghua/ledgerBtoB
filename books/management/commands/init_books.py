@@ -106,7 +106,7 @@ LAKALA_MAPPINGS = {
         ('收货地址', 'remark', [('none', {})], 0),
         # —— 兼容旧 xlsx 导出（订单中心）：复合列用正则提取 ——
         ('id', 'order_no', [('none', {})], 50),
-        ('金额', 'paid_amount', [('regex_extract', {'pattern': '实收[￥¥]([\\d.]+)', 'group': 1}), ('to_decimal', {})], 50),
+        ('金额', 'paid_amount', [('regex_extract', {'pattern': '实收[￥¥]([\\d,.]+)', 'group': 1}), ('to_decimal', {})], 50),
         ('客户', 'counterparty_raw_name', [('regex_extract', {'pattern': '^([^\\s]+)', 'group': 1})], 60),
         ('客户明细Id', 'platform_customer_id', [('none', {})], 50),
         ('订单流水号', 'payment_ref', [('none', {})], 30),

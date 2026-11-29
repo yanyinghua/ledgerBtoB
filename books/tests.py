@@ -3560,6 +3560,44 @@ class B2bRealCsvMappingTest(TestCase):
         self.assertEqual(len(o.payment_status), 30)
         self.assertTrue(o.payment_status.startswith('货到付款'))
 
+    def test_paid_amount_regex_handles_thousands_separator(self):
+        from books.management.commands.init_books import LAKALA_MAPPINGS
+        entry = next(x for x in LAKALA_MAPPINGS['lakala_order']
+                     if x[0] == '金额' and x[1] == 'paid_amount')
+        self.assertIn(',', entry[2][0][1]['pattern'])
+
+    def test_repair_paid_amount_from_csv(self):
+        import io
+        import csv
+        import tempfile
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(['id', '金额', '客户名称', '商品总额', '订单总额'])
+        writer.writerow(["'3545071029988397056",
+                         '实收￥10,891.71商品：￥10,939.21成本：￥9,768.08',
+                         '邻满鲜 四明路店', '10939.21', '10939.21'])
+        with tempfile.NamedTemporaryFile(suffix='.csv', delete=False) as f:
+            f.write(buf.getvalue().encode('utf-8-sig'))
+            path = f.name
+        try:
+            o = _Order.objects.create(source_type='lakala_order',
+                                      external_order_no='3545071029988397056',
+                                      counterparty_raw_name='邻满鲜 四明路店',
+                                      paid_amount=10, total_amount=_Decimal('10939.21'),
+                                      direction='销售')
+            call_command('repair_paid_amount_from_csv', '--file', path, '--dry-run',
+                         stdout=io.StringIO())
+            o.refresh_from_db()
+            self.assertEqual(o.paid_amount, _Decimal('10'))
+            call_command('repair_paid_amount_from_csv', '--file', path, stdout=io.StringIO())
+            o.refresh_from_db()
+            self.assertEqual(o.paid_amount, _Decimal('10891.71'))
+            call_command('repair_paid_amount_from_csv', '--file', path, stdout=io.StringIO())
+            o.refresh_from_db()
+            self.assertEqual(o.paid_amount, _Decimal('10891.71'))
+        finally:
+            os.remove(path)
+
     def test_web_import_lakala_accepts_csv(self):
         user = User.objects.create_superuser('csv_web_admin', 'csv@example.com', 'pw')
         self.client.force_login(user)
