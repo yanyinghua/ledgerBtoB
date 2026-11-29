@@ -1266,6 +1266,15 @@ class PaymentReceipt(models.Model):
     def account_type(self):
         return self.receiving_account.account_type if self.receiving_account_id else '—'
 
+    @property
+    def channel_display(self):
+        """回款来源/渠道展示名：优先账户档案，未关联时按流水前缀/方式即时推导。"""
+        if self.receiving_account_id:
+            return self.receiving_account.account_name or self.receiving_account.channel or '—'
+        from books.receipt_accounts import classify_receipt, prefix_from_external_ref
+        return (classify_receipt(prefix_from_external_ref(self.external_ref),
+                                 self.pay_method, self.payer_account) or '—')
+
     def __str__(self):
         return f'{self.pay_date} {self.payer_name} {self.amount}'
 

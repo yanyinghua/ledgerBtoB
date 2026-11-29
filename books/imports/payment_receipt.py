@@ -19,6 +19,7 @@ from books.imports.engine import (
     load_active_mappings, extract_fields, _read_sheet, _serialize, _canon_hash, BULK,
 )
 from books.imports.utils import to_date, to_decimal
+from books.receipt_accounts import classify_receipt, ensure_receiving_accounts
 from books.matching.normalization import (
     resolve_customer, resolve_owner, resolve_owner_account, resolve_receiving_account,
 )
@@ -245,6 +246,12 @@ def _build_receipt(raw, mappings, upload, stats=None, default_owner=None, ref_pr
         ar2 = resolve_owner_account(r.owner, channel_type, pay_method)
         if ar2:
             r.receiving_account = ar2.obj
+
+    # 兜底：按来源前缀/收款方式/付款账号归入渠道账户（户名精确匹配仍优先）
+    if r.receiving_account is None:
+        name = classify_receipt(ref_prefix, pay_method, payer_account)
+        if name:
+            r.receiving_account = ensure_receiving_accounts()[name]
 
     if r.entity or r.owner or r.receiving_account or r.order:
         r.match_status = '自动已匹配'

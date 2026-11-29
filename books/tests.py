@@ -18,7 +18,7 @@ from books.imports.utils import upsert_customer_salesperson, to_date
 from books.models import CustomerSalesperson, SalespersonChangeReminder, NameMapping
 from books.models import (Order, OrderDetail, PaymentReceipt, ShopBusinessRegistry,
                           CollectionReminder, ShopStatement, CustomerEntity,
-                          SalespersonProfile, Department)
+                          SalespersonProfile, Department, ReceivingAccount)
 from books.views import _customer_aging, _perf_for_customer, sales_perf_export
 from books.imports.operators import op_sum_columns
 from books.imports.lakala import _build_order
@@ -4510,3 +4510,110 @@ class ShopBaseDataTest(TestCase):
         self.assertEqual(ShopBusinessRegistry.objects.count(), 1)
         obj.refresh_from_db()
         self.assertEqual(obj.platform, '人工渠道')
+
+
+class B2bReceiptChannelAccountTest(TestCase):
+    """回款来源/渠道账户：分类、建档、回填与展示。"""
+
+    def setUp(self):
+        admin_grp, _ = Group.objects.get_or_create(name='管理员')
+        self.admin = User.objects.create_user('channel_admin', password='pw')
+        self.admin.groups.add(admin_grp)
+        self.admin.profile.account_status = '已授权'
+        self.admin.profile.save()
+        self.client = Client()
+        self.client.force_login(self.admin)
+
+    @staticmethod
+    def _fzg_file(merchant='商户甲', pay_method='微信', payer_account='oABCDEFGHIJKLMN'):
+        import openpyxl as _op
+        wb = _op.Workbook()
+        ws = wb.active
+        ws.append(['商户号', '商户名称', '交易时间', '交易金额', '支付方式',
+                   '业务类型', '交易单号', '交易备注3(用户账号)'])
+        ws.append(['M1', merchant, '2026-07-01 10:00:00', '100', pay_method,
+                   '收款', 'TXN1', payer_account])
+        buf = _io.BytesIO()
+        wb.save(buf)
+        return _NamedBytes2(buf.getvalue(), '富掌柜交易明细（07-10）.xlsx')
+
+    def test_classify_prefix_beats_pay_method(self):
+        from books.receipt_accounts import classify_receipt
+        self.assertEqual(classify_receipt('富掌柜交易明细（07-10）', '微信', 'oABCDEFGHIJKLMN'), '富掌柜')
+        self.assertEqual(classify_receipt('招行明细', '支付宝', ''), '招行')
+        self.assertEqual(classify_receipt('建行交易查询', '微信', ''), '建行')
+        self.assertEqual(classify_receipt('线上收款', '微信', ''), '拉卡拉')
+
+    def test_classify_fallback_and_normalization(self):
+        from books.receipt_accounts import classify_receipt, prefix_from_external_ref
+        self.assertEqual(classify_receipt('', '支付宝', ''), '支付宝')
+        self.assertEqual(classify_receipt('', '', 'oABCDEFGHIJKLMN'), '微信')
+        self.assertEqual(classify_receipt('', '', '2088123456789012'), '支付宝')
+        self.assertIsNone(classify_receipt('', '', ''))
+        self.assertEqual(prefix_from_external_ref("'富掌柜交易明细（07-10）:TXN1"), '富掌柜交易明细(07-10)')
+
+    def test_ensure_accounts_idempotent(self):
+        from books.receipt_accounts import ensure_receiving_accounts
+        first = ensure_receiving_accounts()
+        self.assertEqual(len(first), 7)
+        pks = {name: acc.pk for name, acc in first.items()}
+        second = ensure_receiving_accounts()
+        self.assertEqual({name: acc.pk for name, acc in second.items()}, pks)
+        self.assertEqual(ReceivingAccount.objects.count(), 7)
+        self.assertEqual(first['富掌柜'].channel, '其他')
+        self.assertEqual(first['招行'].channel, '银行')
+
+    def test_import_links_classified_account(self):
+        from books.imports.payment_receipt import run_import_payment_receipt as _run
+        up = _run(self._fzg_file(), User.objects.create_user('fzg_channel_u', password='x'))
+        self.assertEqual(up.status, 'success')
+        r = _PaymentReceipt.objects.get(external_ref__contains=':TXN1')
+        self.assertEqual(r.receiving_account.account_name, '富掌柜')
+
+    def test_import_explicit_account_name_wins(self):
+        from books.imports.payment_receipt import run_import_payment_receipt as _run
+        explicit = ReceivingAccount.objects.create(account_name='商户甲', channel='银行')
+        up = _run(self._fzg_file(merchant='商户甲'), User.objects.create_user('explicit_u', password='x'))
+        self.assertEqual(up.status, 'success')
+        r = _PaymentReceipt.objects.get(external_ref__contains=':TXN1')
+        self.assertEqual(r.receiving_account, explicit)
+
+    def test_backfill_dry_run_real_and_idempotent(self):
+        _PaymentReceipt.objects.create(source_type='payment_detail', external_ref='富掌柜交易明细（07-10）:R1',
+                                       amount=10, pay_method='微信')
+        _PaymentReceipt.objects.create(source_type='payment_detail', external_ref='招行明细:R2',
+                                       amount=20, pay_method='支付宝')
+        call_command('backfill_receipt_channel_account', '--dry-run', stdout=_io.StringIO())
+        self.assertEqual(ReceivingAccount.objects.count(), 0)
+        self.assertEqual(_PaymentReceipt.objects.exclude(receiving_account=None).count(), 0)
+        call_command('backfill_receipt_channel_account', stdout=_io.StringIO())
+        self.assertEqual(_PaymentReceipt.objects.exclude(receiving_account=None).count(), 2)
+        names = {r.external_ref: r.receiving_account.account_name for r in _PaymentReceipt.objects.all()}
+        self.assertEqual(names['富掌柜交易明细（07-10）:R1'], '富掌柜')
+        self.assertEqual(names['招行明细:R2'], '招行')
+        call_command('backfill_receipt_channel_account', stdout=_io.StringIO())
+        self.assertEqual(ReceivingAccount.objects.count(), 7)
+
+    def test_backfill_keeps_manual_link(self):
+        manual = ReceivingAccount.objects.create(account_name='手工账户', channel='银行')
+        r = _PaymentReceipt.objects.create(source_type='payment_detail', external_ref='招行明细:R3',
+                                           amount=10, pay_method='微信', receiving_account=manual)
+        call_command('backfill_receipt_channel_account', stdout=_io.StringIO())
+        r.refresh_from_db()
+        self.assertEqual(r.receiving_account, manual)
+
+    def test_channel_display_property_and_page(self):
+        linked = _PaymentReceipt.objects.create(
+            source_type='payment_detail', external_ref='招行明细:R4', amount=10,
+            receiving_account=ReceivingAccount.objects.create(account_name='招行', channel='银行'))
+        derived = _PaymentReceipt.objects.create(
+            source_type='payment_detail', external_ref='富掌柜交易明细（07-10）:R5', amount=10,
+            pay_method='微信')
+        unknown = _PaymentReceipt.objects.create(source_type='payment_detail', external_ref='OTHER:R6', amount=10)
+        self.assertEqual(linked.channel_display, '招行')
+        self.assertEqual(derived.channel_display, '富掌柜')
+        self.assertEqual(unknown.channel_display, '—')
+        resp = self.client.get('/shop/receipts/')
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, '收款渠道/来源')
+        self.assertContains(resp, '富掌柜')

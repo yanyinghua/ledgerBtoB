@@ -29,14 +29,14 @@
   <table class="table table-sm table-striped table-bordered align-middle">
     <thead class="table-light"><tr>
       {% if can_edit %}<th>选择</th>{% endif %}
-      <th>收款账户类型</th><th>收款日期</th><th class="text-end">金额</th><th>付款人</th>
+      <th>收款渠道/来源</th><th>收款日期</th><th class="text-end">金额</th><th>付款人</th>
       <th>付款账号</th><th>店铺名称</th><th>编辑人</th><th>编辑时间</th><th></th>
     </tr></thead>
     <tbody>
     {% for r in rows %}
       <tr>
         {% if can_edit %}<td><input type="checkbox" name="ids" value="{{ r.pk }}" form="bulk-form" class="form-check-input" aria-label="选择本行"></td>{% endif %}
-        <td>{{ r.account_type }}</td>
+        <td>{{ r.channel_display }}</td>
         <td>{{ r.pay_date|date:'Y-m-d'|default:'-' }}</td>
         <td class="text-end">{{ r.amount|cny }}</td>
         <td>{{ r.payer_name|default:'-' }}</td>
