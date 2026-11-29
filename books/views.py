@@ -202,9 +202,10 @@ def import_upload(request):
         if not st or not f:
             messages.error(request, '请选择来源类型并上传 Excel 文件。')
         else:
-            if st == 'fund_handler':
-                # 容错：若上传的其实是「收款明细」（富掌柜/招行表头），自动走收款明细导入器，
-                # 避免用户选错来源导致「尚未配置 other 列映射」的困惑。
+            if st in ('fund_handler', 'bank'):
+                # 容错：若上传的其实是「收款明细」（富掌柜/招行表头），自动走收款明细导入器。
+                # 银行流水在旧体系里属于 bank 来源但没有列映射，用户选 bank 上传招行明细时
+                # 过去会报「该来源类型尚未配置列映射」，这里按表头自动识别并正确落库。
                 from books.imports.payment_receipt import detect_template
                 detected = None
                 try:
@@ -226,11 +227,13 @@ def import_upload(request):
                     from books.imports.payment_receipt import run_import_payment_receipt
                     upload = run_import_payment_receipt(f, request.user)
                     if upload.status == 'success':
-                        messages.info(request, f'检测到该文件为「{detected}」收款明细，已按收款明细导入（而非资金明细业务员表）。')
-                else:
+                        messages.info(request, f'检测到该文件为「{detected}」收款明细，已按收款明细导入（未走原选择的来源类型）。')
+                elif st == 'fund_handler':
                     # 资金明细业务员表走专用导入：复用「other」列映射，写入独立表
                     # FundReceiptHandler（避免成为主表重复交易），随后按表回填银行经手人。
                     upload = import_fund_handler(f, request.user)
+                else:
+                    upload = run_import(st, f, request.user, tag=tag)
             elif st in ('lakala_order', 'lakala_order_api'):
                 # 拉卡拉订单走 B2B 订单导入器（Order + 归一），而不是旧 MasterRecord。
                 # 用户在「导入数据」页误选该来源时也能正确落库。

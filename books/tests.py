@@ -4602,6 +4602,30 @@ class B2bReceiptChannelAccountTest(TestCase):
         r.refresh_from_db()
         self.assertEqual(r.receiving_account, manual)
 
+    def test_generic_bank_import_auto_detects_cmb_receipts(self):
+        """通用导入页误选 bank 上传招行明细时，应按表头自动走收款明细导入。"""
+        import openpyxl as _op
+        wb = _op.Workbook()
+        ws = wb.active
+        ws.append(['交易日', '交易时间', '交易类型', '交易金额', '流水号',
+                   '收(付)方名称', '收(付)方账号', '账号名称'])
+        ws.append(['2026-07-01', '10:00:00', '提回对公户收款', '1000', 'CMB1',
+                   '付款方A', '6222', '收款户'])
+        buf = _io.BytesIO()
+        wb.save(buf)
+        resp = self.client.post('/import/', {
+            'source_type': 'bank',
+            'file': SimpleUploadedFile(
+                '招行明细.xlsx', buf.getvalue(),
+                content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'),
+        })
+        self.assertEqual(resp.status_code, 302)
+        up = SourceUpload.objects.order_by('-id').first()
+        self.assertEqual(up.status, 'success')
+        self.assertIn('招行交易查询', up.note or '')
+        r = _PaymentReceipt.objects.get(external_ref__contains='招行明细:')
+        self.assertEqual(r.channel_display, '招行')
+
     def test_channel_display_property_and_page(self):
         linked = _PaymentReceipt.objects.create(
             source_type='payment_detail', external_ref='招行明细:R4', amount=10,
