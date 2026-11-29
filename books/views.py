@@ -3342,20 +3342,21 @@ def import_payment_page(request):
 # 店铺往来账：往来明细 / 订单检索 / 穿透 / 抹零
 # ===========================================================================
 SHOP_LEDGER_SORT = {
-    'date': ('order_date', sorting.DESC),
+    'date': ('date', sorting.DESC),
     'shop': ('shop_name', sorting.ASC),
-    'order_no': ('external_order_no', sorting.ASC),
-    'amount': ('total_amount', sorting.DESC),
-    'refund': ('refund_amount', sorting.DESC),
-    'cost': ('cost_amount', sorting.DESC),
+    'order_no': ('order_no', sorting.ASC),
+    'amount': ('amount', sorting.DESC),
+    'refund': ('refund', sorting.DESC),
+    'cost': ('cost', sorting.DESC),
     'region': ('region', sorting.ASC),
     'supervisor': ('supervisor', sorting.ASC),
 }
 
 
 def _shop_ledger_queryset(request):
-    """往来明细/检索的公共过滤：先过行级权限，再套筛选条件。"""
-    qs = visible_order_queryset(request.user, Order.objects.select_related(
+    """往来明细公共过滤：订单 + 回款合并为统一明细行（先过行级权限）。"""
+    base_orders = visible_order_queryset(request.user, Order.objects.all())
+    orders_qs = visible_order_queryset(request.user, Order.objects.select_related(
         'salesperson', 'department', 'merchant', 'counterparty', 'customer_entity'))
     filters = {
         'order_no': request.GET.get('order_no', '').strip(),
@@ -3368,51 +3369,101 @@ def _shop_ledger_queryset(request):
         'q': request.GET.get('q', '').strip(),
     }
     if filters['order_no']:
-        qs = qs.filter(external_order_no__icontains=filters['order_no'])
+        orders_qs = orders_qs.filter(external_order_no__icontains=filters['order_no'])
     if filters['shop_name']:
-        qs = qs.filter(shop_name__icontains=filters['shop_name'])
+        orders_qs = orders_qs.filter(shop_name__icontains=filters['shop_name'])
     if filters['region']:
-        qs = qs.filter(region__icontains=filters['region'])
+        orders_qs = orders_qs.filter(region__icontains=filters['region'])
     if filters['status']:
-        qs = qs.filter(order_status=filters['status'])
+        orders_qs = orders_qs.filter(order_status=filters['status'])
     if filters['salesperson']:
         sp = filters['salesperson']
         if sp.isdigit():
-            qs = qs.filter(Q(salesperson_id=int(sp)) | Q(salesperson_raw__icontains=sp))
+            orders_qs = orders_qs.filter(Q(salesperson_id=int(sp)) | Q(salesperson_raw__icontains=sp))
         else:
-            qs = qs.filter(Q(salesperson__name__icontains=sp) | Q(salesperson_raw__icontains=sp))
+            orders_qs = orders_qs.filter(Q(salesperson__name__icontains=sp) |
+                                         Q(salesperson_raw__icontains=sp))
     if filters['date_from']:
-        qs = qs.filter(order_date__gte=filters['date_from'])
+        orders_qs = orders_qs.filter(order_date__gte=filters['date_from'])
     if filters['date_to']:
-        qs = qs.filter(order_date__lte=filters['date_to'])
+        orders_qs = orders_qs.filter(order_date__lte=filters['date_to'])
     if filters['q']:
-        qs = qs.filter(Q(external_order_no__icontains=filters['q']) |
-                       Q(shop_name__icontains=filters['q']) |
-                       Q(counterparty_raw_name__icontains=filters['q']) |
-                       Q(goods_summary__icontains=filters['q']) |
-                       Q(remark__icontains=filters['q']))
-    return qs, filters
+        orders_qs = orders_qs.filter(Q(external_order_no__icontains=filters['q']) |
+                                     Q(shop_name__icontains=filters['q']) |
+                                     Q(counterparty_raw_name__icontains=filters['q']) |
+                                     Q(goods_summary__icontains=filters['q']) |
+                                     Q(remark__icontains=filters['q']))
+
+    # 业务员/区域/状态是订单维度，回款没有对应字段；命中这些筛选时不并入回款。
+    include_receipts = not any(filters[k] for k in ('salesperson', 'region', 'status'))
+    receipt_qs = PaymentReceipt.objects.select_related('entity', 'owner', 'receiving_account')
+    role = get_user_role(request.user)
+    if role not in (ROLE_ADMIN, ROLE_EXECUTIVE, ROLE_QUERY):
+        # 回款没有商户/业务员字段：受限角色只放行关联到可见订单的回款。
+        receipt_qs = receipt_qs.filter(order_id__in=base_orders.values('id'))
+    if include_receipts:
+        if filters['order_no']:
+            receipt_qs = receipt_qs.filter(external_ref__icontains=filters['order_no'])
+        if filters['shop_name']:
+            receipt_qs = receipt_qs.filter(shop_name__icontains=filters['shop_name'])
+        if filters['date_from']:
+            receipt_qs = receipt_qs.filter(pay_date__gte=filters['date_from'])
+        if filters['date_to']:
+            receipt_qs = receipt_qs.filter(pay_date__lte=filters['date_to'])
+        if filters['q']:
+            receipt_qs = receipt_qs.filter(Q(external_ref__icontains=filters['q']) |
+                                           Q(shop_name__icontains=filters['q']) |
+                                           Q(payer_name__icontains=filters['q']) |
+                                           Q(payer_account__icontains=filters['q']))
+
+    rows = []
+    for o in orders_qs:
+        rows.append({
+            'type': '订单', 'pk': o.pk, 'shop_name': o.shop_name,
+            'order_no': o.external_order_no, 'date': o.order_date,
+            'amount': float(o.net_amount), 'goods': float(o.goods_amount),
+            'discount': float(o.discount_amount), 'refund': float(o.refund_amount),
+            'cost': float(o.cost_amount), 'profit': float(o.gross_profit),
+            'margin_pct': o.gross_margin_pct, 'status': o.order_status,
+            'salesperson': o.salesperson.name if o.salesperson_id else o.salesperson_raw,
+            'supervisor': o.supervisor, 'region': o.region,
+        })
+    if include_receipts:
+        for r in receipt_qs:
+            rows.append({
+                'type': '回款', 'pk': r.pk, 'shop_name': r.shop_name,
+                'order_no': r.external_ref, 'date': r.pay_date,
+                'amount': float(r.amount), 'goods': 0.0, 'discount': 0.0, 'refund': 0.0,
+                'cost': 0.0, 'profit': 0.0, 'margin_pct': 0.0, 'status': r.match_status,
+                'salesperson': '', 'supervisor': '', 'region': '',
+            })
+    rows.sort(key=lambda x: (x['date'] or date.min, x['pk']), reverse=True)
+    return rows, filters
 
 
-def _shop_ledger_summary(qs):
-    a = qs.aggregate(cnt=Count('id'), total=Sum('total_amount'), goods=Sum('goods_amount'),
-                     discount=Sum('discount_amount'), refund=Sum('refund_amount'),
-                     cost=Sum('cost_amount'), round_off=Sum('round_off'))
-    net = (a['total'] or 0) - (a['refund'] or 0) - (a['round_off'] or 0)
-    profit = net - (a['cost'] or 0)
-    a.update(net=net, profit=profit,
-             margin=float(profit / net) if net > 0 else 0)
-    return a
+def _shop_ledger_summary(rows):
+    orders = [r for r in rows if r['type'] == '订单']
+    receipts = [r for r in rows if r['type'] == '回款']
+    net = sum(r['amount'] for r in orders)
+    cost = sum(r['cost'] for r in orders)
+    profit = net - cost
+    return {
+        'cnt': len(rows), 'order_cnt': len(orders), 'receipt_cnt': len(receipts),
+        'net': net, 'goods': sum(r['goods'] for r in orders),
+        'discount': sum(r['discount'] for r in orders),
+        'refund': sum(r['refund'] for r in orders), 'cost': cost,
+        'profit': profit, 'margin': float(profit / net) if net > 0 else 0,
+        'receipt_amount': sum(r['amount'] for r in receipts),
+    }
 
 
 @login_required
 def shop_ledger_list(request):
-    """往来明细 + 订单检索：15 列表头，按订单id可穿透。"""
-    qs, filters = _shop_ledger_queryset(request)
-    summary = _shop_ledger_summary(qs)
-    qs, sort = sorting.sort_queryset(qs, request.GET, fields=SHOP_LEDGER_SORT,
-                                     default=('order_date', 'id'),
-                                     default_key='date', default_dir=sorting.DESC)
+    """往来明细 + 订单检索：订单与回款同为明细行，订单id可穿透。"""
+    rows, filters = _shop_ledger_queryset(request)
+    summary = _shop_ledger_summary(rows)
+    rows, sort = sorting.sort_rows(rows, request.GET, fields=SHOP_LEDGER_SORT,
+                                   default_key='date', default_dir=sorting.DESC)
     per_page_choices = [20, 50, 100, 200]
     try:
         per_page = int(request.GET.get('per_page', 50))
@@ -3420,7 +3471,7 @@ def shop_ledger_list(request):
         per_page = 50
     if per_page not in per_page_choices:
         per_page = 50
-    page_obj = Paginator(qs, per_page).get_page(request.GET.get('page'))
+    page_obj = Paginator(rows, per_page).get_page(request.GET.get('page'))
     qd = request.GET.copy()
     qd.pop('page', None)
     base = visible_order_queryset(request.user, Order.objects.all())
@@ -3437,8 +3488,8 @@ def shop_ledger_list(request):
 
 @login_required
 def shop_ledger_export(request):
-    """与页面同口径的 Excel 导出（15 列）。"""
-    qs, _ = _shop_ledger_queryset(request)
+    """与页面同口径的 Excel 导出（15 列，订单 + 回款）。"""
+    rows, _ = _shop_ledger_queryset(request)
     import openpyxl
     from io import BytesIO
     wb = openpyxl.Workbook()
@@ -3447,14 +3498,12 @@ def shop_ledger_export(request):
     headers = ['单据类型', '店铺名称', '订单id', '日期', '金额', '商品金额', '折扣', '退款',
                '成本金额', '毛利', '毛利率', '状态', '业务员', '业务主管', '区域']
     ws.append(headers)
-    for o in qs.order_by('-order_date', '-id'):
+    for row in rows:
         ws.append([
-            '订单', o.shop_name, o.external_order_no, str(o.order_date or ''),
-            float(o.net_amount), float(o.goods_amount), float(o.discount_amount),
-            float(o.refund_amount), float(o.cost_amount), float(o.gross_profit),
-            o.gross_margin_pct, o.order_status,
-            o.salesperson.name if o.salesperson_id else o.salesperson_raw,
-            o.supervisor, o.region,
+            row['type'], row['shop_name'], row['order_no'], str(row['date'] or ''),
+            row['amount'], row['goods'], row['discount'], row['refund'], row['cost'],
+            row['profit'], row['margin_pct'], row['status'], row['salesperson'],
+            row['supervisor'], row['region'],
         ])
     out = BytesIO()
     wb.save(out)

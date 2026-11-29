@@ -58,7 +58,8 @@
 </div>
 
 <div class="alert alert-light py-2 mb-2">
-  共 <strong>{{ summary.cnt }}</strong> 单 ｜ 金额 <strong>{{ summary.net|cny }}</strong>
+  共 <strong>{{ summary.cnt }}</strong> 条（订单 {{ summary.order_cnt }} ｜ 回款 {{ summary.receipt_cnt }}）｜ 订单净额 <strong>{{ summary.net|cny }}</strong>
+  ｜ 回款金额 <strong>{{ summary.receipt_amount|cny }}</strong>
   ｜ 商品金额 <strong>{{ summary.goods|cny }}</strong> ｜ 退款 <strong>{{ summary.refund|cny }}</strong>
   ｜ 成本 <strong>{{ summary.cost|cny }}</strong> ｜ 毛利 <strong>{{ summary.profit|cny }}</strong>
   ｜ 毛利率 <strong>{{ summary.margin|floatformat:"2" }}%</strong>
@@ -86,23 +87,29 @@
       </tr>
     </thead>
     <tbody>
-    {% for o in orders %}
+    {% for row in orders %}
       <tr>
-        <td>订单</td>
-        <td title="{{ o.shop_name }}">{{ o.shop_name|default:'-' }}</td>
-        <td><a href="{% url 'shop_order_detail' o.pk %}" title="穿透查询订单明细">{{ o.external_order_no }}</a></td>
-        <td>{{ o.order_date|date:'Y-m-d'|default:'-' }}</td>
-        <td class="text-end">{{ o.net_amount|cny }}</td>
-        <td class="text-end">{{ o.goods_amount|cny }}</td>
-        <td class="text-end">{{ o.discount_amount|cny }}</td>
-        <td class="text-end">{{ o.refund_amount|cny }}</td>
-        <td class="text-end">{{ o.cost_amount|cny }}</td>
-        <td class="text-end">{{ o.gross_profit|cny }}</td>
-        <td class="text-end">{{ o.gross_margin_pct|floatformat:"2" }}%</td>
-        <td>{{ o.order_status|default:'-' }}</td>
-        <td>{{ o.salesperson.name|default:o.salesperson_raw|default:'-' }}</td>
-        <td>{{ o.supervisor|default:'-' }}</td>
-        <td>{{ o.region|default:'-' }}</td>
+        <td>{% if row.type == '回款' %}<span class="badge bg-info text-dark">回款</span>{% else %}订单{% endif %}</td>
+        <td title="{{ row.shop_name }}">{{ row.shop_name|default:'-' }}</td>
+        <td>
+          {% if row.type == '回款' %}
+          <a href="{% url 'shop_receipt_list' %}?shop_name={{ row.shop_name|urlencode }}" title="查看该店铺回款">{{ row.order_no }}</a>
+          {% else %}
+          <a href="{% url 'shop_order_detail' row.pk %}" title="穿透查询订单明细">{{ row.order_no }}</a>
+          {% endif %}
+        </td>
+        <td>{{ row.date|date:'Y-m-d'|default:'-' }}</td>
+        <td class="text-end">{{ row.amount|cny }}</td>
+        <td class="text-end">{{ row.goods|cny }}</td>
+        <td class="text-end">{{ row.discount|cny }}</td>
+        <td class="text-end">{{ row.refund|cny }}</td>
+        <td class="text-end">{{ row.cost|cny }}</td>
+        <td class="text-end">{{ row.profit|cny }}</td>
+        <td class="text-end">{{ row.margin_pct|floatformat:"2" }}%</td>
+        <td>{{ row.status|default:'-' }}</td>
+        <td>{{ row.salesperson|default:'-' }}</td>
+        <td>{{ row.supervisor|default:'-' }}</td>
+        <td>{{ row.region|default:'-' }}</td>
       </tr>
     {% empty %}
       <tr><td colspan="15" class="text-muted text-center py-4">该筛选条件下无记录。</td></tr>

@@ -3883,6 +3883,55 @@ class B2bShopLedgerTest(TestCase):
         self.assertEqual(len(headers), 15)
         self.assertEqual(headers[0], '单据类型')
 
+    def test_shop_ledger_includes_receipt_rows(self):
+        import openpyxl
+        from io import BytesIO
+        self._order(external_order_no='OD-R1', shop_name='回款测试店',
+                    order_date=datetime.date(2026, 1, 5))
+        r = PaymentReceipt.objects.create(source_type='payment_detail', external_ref='PAY-R1',
+                                          shop_name='回款测试店', amount=88.5,
+                                          pay_date=datetime.date(2026, 1, 6))
+        resp = self.client.get('/shop/ledger/?shop_name=回款测试店')
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'PAY-R1')
+        self.assertContains(resp, '¥88.50')
+        self.assertContains(resp, '回款金额')
+        # 排序参数对合并后的行同样生效
+        self.assertEqual(self.client.get('/shop/ledger/?shop_name=回款测试店&sort=amount&dir=desc').status_code, 200)
+        export = self.client.get('/shop/ledger/export/?shop_name=回款测试店')
+        self.assertEqual(export.status_code, 200)
+        rows = list(openpyxl.load_workbook(BytesIO(export.content)).active.values)
+        self.assertEqual(rows[0][0], '单据类型')
+        types = [row[0] for row in rows[1:]]
+        self.assertIn('订单', types)
+        self.assertIn('回款', types)
+        receipt_row = [row for row in rows[1:] if row[0] == '回款'][0]
+        self.assertEqual(float(receipt_row[4]), 88.5)
+        self.assertEqual(receipt_row[2], 'PAY-R1')
+
+    def test_shop_ledger_receipt_row_permission(self):
+        sp = SalespersonProfile.objects.create(name='业务员乙')
+        u = User.objects.create_user('sp_ledger', password='pw')
+        sp_grp, _ = Group.objects.get_or_create(name='业务员')
+        u.groups.add(sp_grp)
+        u.profile.account_status = '已授权'
+        u.profile.salesperson = sp
+        u.profile.save()
+        sp.user = u
+        sp.save()
+        own = self._order(external_order_no='OD-OWN2', shop_name='自有店')
+        own.salesperson = sp
+        own.save(update_fields=['salesperson'])
+        PaymentReceipt.objects.create(source_type='payment_detail', external_ref='PAY-OTHER',
+                                      shop_name='他人店', amount=100)
+        client = Client()
+        client.force_login(u)
+        resp = client.get('/shop/ledger/')
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'OD-OWN2')
+        self.assertNotContains(resp, 'PAY-OTHER')
+        self.assertNotContains(resp, '他人店')
+
     def test_order_detail_penetration_and_roundoff(self):
         o = self._order()
         d = OrderDetail.objects.create(order=o, detail_no='D-1', goods_name='测试商品',
