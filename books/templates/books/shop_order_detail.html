@@ -68,6 +68,18 @@
       <tr><td colspan="10" class="text-center text-muted">暂无明细行（历史订单可展开下方原始行）。</td></tr>
       {% endfor %}
     {% endfor %}
+    {% if details or raw_rows %}
+      <tr class="table-info fw-semibold">
+        <td colspan="3">汇总</td>
+        <td class="text-end">{{ detail_summary.qty }}</td>
+        <td class="text-end">-</td>
+        <td class="text-end">{{ detail_summary.subtotal|cny }}</td>
+        <td class="text-end">{{ detail_summary.discount|cny }}</td>
+        <td class="text-end">{% if details %}{{ detail_summary.discounted_subtotal|cny }}{% else %}-{% endif %}</td>
+        <td class="text-end">{{ detail_summary.paid_amount|cny }}</td>
+        <td class="text-end">{{ detail_summary.refund_amount|cny }}</td>
+      </tr>
+    {% endif %}
     </tbody>
   </table>
 </div>

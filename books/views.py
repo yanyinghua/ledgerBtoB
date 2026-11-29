@@ -1,6 +1,8 @@
 """往来账管理系统 —— 视图。"""
 import secrets as _secrets
+from collections import defaultdict
 from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
 from django.conf import settings
 from django.contrib.auth import login as auth_login, get_user_model
 from django.contrib.auth.views import LoginView, LogoutView, PasswordChangeView, redirect_to_login
@@ -3345,12 +3347,42 @@ SHOP_LEDGER_SORT = {
     'date': ('date', sorting.DESC),
     'shop': ('shop_name', sorting.ASC),
     'order_no': ('order_no', sorting.ASC),
-    'amount': ('amount', sorting.DESC),
+    'amount': ('debit', sorting.DESC),  # 兼容旧书签：旧「金额」列现按借方（实收）排序
+    'opening': ('opening', sorting.DESC),
+    'debit': ('debit', sorting.DESC),
+    'credit': ('credit', sorting.DESC),
+    'balance': ('balance', sorting.DESC),
     'refund': ('refund', sorting.DESC),
     'cost': ('cost', sorting.DESC),
     'region': ('region', sorting.ASC),
     'supervisor': ('supervisor', sorting.ASC),
 }
+
+
+def _shop_opening_map(request, filters, base_orders):
+    """各店铺期初：期初余额表 + 筛选起始日前的订单实收 - 回款。
+
+    无 date_from 时只取 OpeningBalance（与对账单口径一致）；历史流水按行级权限过滤。
+    """
+    start = filters.get('date_from') or ''
+    ob = OpeningBalance.objects.all()
+    if start:
+        ob = ob.filter(occur_date__lt=start)
+    result = defaultdict(float)
+    for x in ob.values('unit_name').annotate(d=Sum('debit'), c=Sum('credit')):
+        result[x['unit_name'] or ''] += float(x['d'] or 0) - float(x['c'] or 0)
+    if not start:
+        return dict(result)
+
+    for x in visible_order_queryset(request.user, Order.objects.all()).filter(
+            order_date__lt=start).values('shop_name').annotate(s=Sum('paid_amount')):
+        result[x['shop_name'] or ''] += float(x['s'] or 0)
+    rq = PaymentReceipt.objects.all()
+    if get_user_role(request.user) not in (ROLE_ADMIN, ROLE_EXECUTIVE, ROLE_QUERY):
+        rq = rq.filter(order_id__in=base_orders.values('id'))
+    for x in rq.filter(pay_date__lt=start).values('shop_name').annotate(s=Sum('amount')):
+        result[x['shop_name'] or ''] -= float(x['s'] or 0)
+    return dict(result)
 
 
 def _shop_ledger_queryset(request):
@@ -3421,7 +3453,8 @@ def _shop_ledger_queryset(request):
         rows.append({
             'type': '订单', 'pk': o.pk, 'shop_name': o.shop_name,
             'order_no': o.external_order_no, 'date': o.order_date,
-            'amount': float(o.net_amount), 'goods': float(o.goods_amount),
+            'amount': float(o.net_amount), 'debit': float(o.paid_amount), 'credit': 0.0,
+            'goods': float(o.goods_amount),
             'discount': float(o.discount_amount), 'refund': float(o.refund_amount),
             'cost': float(o.cost_amount), 'profit': float(o.gross_profit),
             'margin_pct': o.gross_margin_pct, 'status': o.order_status,
@@ -3433,10 +3466,26 @@ def _shop_ledger_queryset(request):
             rows.append({
                 'type': '回款', 'pk': r.pk, 'shop_name': r.shop_name,
                 'order_no': r.external_ref, 'date': r.pay_date,
-                'amount': float(r.amount), 'goods': 0.0, 'discount': 0.0, 'refund': 0.0,
+                'amount': float(r.amount), 'debit': 0.0, 'credit': float(r.amount),
+                'goods': 0.0, 'discount': 0.0, 'refund': 0.0,
                 'cost': 0.0, 'profit': 0.0, 'margin_pct': 0.0, 'status': r.match_status,
                 'salesperson': '', 'supervisor': '', 'region': '',
             })
+
+    # 逐店按日期顺序结转余额；计算在显示排序之前完成，余额不随表头排序改变。
+    opening_map = _shop_opening_map(request, filters, base_orders)
+    by_shop = defaultdict(list)
+    for i, row in enumerate(rows):
+        by_shop[row['shop_name'] or ''].append(i)
+    for shop, indexes in by_shop.items():
+        indexes.sort(key=lambda i: (rows[i]['date'] or date.min, rows[i]['pk']))
+        opening = opening_map.get(shop, 0.0)
+        balance = opening
+        for i in indexes:
+            row = rows[i]
+            row['opening'] = opening
+            balance += row['debit'] - row['credit']
+            row['balance'] = balance
     rows.sort(key=lambda x: (x['date'] or date.min, x['pk']), reverse=True)
     return rows, filters
 
@@ -3447,6 +3496,12 @@ def _shop_ledger_summary(rows):
     net = sum(r['amount'] for r in orders)
     cost = sum(r['cost'] for r in orders)
     profit = net - cost
+    debit = sum(r['debit'] for r in rows)
+    credit = sum(r['credit'] for r in rows)
+    openings = {}
+    for r in rows:
+        openings.setdefault(r['shop_name'] or '', r['opening'])
+    opening = sum(openings.values())
     return {
         'cnt': len(rows), 'order_cnt': len(orders), 'receipt_cnt': len(receipts),
         'net': net, 'goods': sum(r['goods'] for r in orders),
@@ -3454,6 +3509,8 @@ def _shop_ledger_summary(rows):
         'refund': sum(r['refund'] for r in orders), 'cost': cost,
         'profit': profit, 'margin': float(profit / net) if net > 0 else 0,
         'receipt_amount': sum(r['amount'] for r in receipts),
+        'opening': opening, 'debit': debit, 'credit': credit,
+        'closing': opening + debit - credit,
     }
 
 
@@ -3488,23 +3545,31 @@ def shop_ledger_list(request):
 
 @login_required
 def shop_ledger_export(request):
-    """与页面同口径的 Excel 导出（15 列，订单 + 回款）。"""
+    """与页面同口径的 Excel 导出（18 列，订单借 / 回款贷 / 期初与余额）。"""
     rows, _ = _shop_ledger_queryset(request)
+    summary = _shop_ledger_summary(rows)
     import openpyxl
     from io import BytesIO
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = '店铺往来明细'
-    headers = ['单据类型', '店铺名称', '订单id', '日期', '金额', '商品金额', '折扣', '退款',
-               '成本金额', '毛利', '毛利率', '状态', '业务员', '业务主管', '区域']
+    headers = ['单据类型', '店铺名称', '订单id', '日期', '期初余额', '借方金额', '贷方金额',
+               '余额', '商品金额', '折扣', '退款', '成本金额', '毛利', '毛利率', '状态',
+               '业务员', '业务主管', '区域']
     ws.append(headers)
     for row in rows:
         ws.append([
             row['type'], row['shop_name'], row['order_no'], str(row['date'] or ''),
-            row['amount'], row['goods'], row['discount'], row['refund'], row['cost'],
+            row['opening'], row['debit'], row['credit'], row['balance'],
+            row['goods'], row['discount'], row['refund'], row['cost'],
             row['profit'], row['margin_pct'], row['status'], row['salesperson'],
             row['supervisor'], row['region'],
         ])
+    ws.append([
+        '合计', '', '', '', summary['opening'], summary['debit'], summary['credit'],
+        summary['closing'], summary['goods'], summary['discount'], summary['refund'],
+        summary['cost'], summary['profit'], summary['margin'], '', '', '', '',
+    ])
     out = BytesIO()
     wb.save(out)
     out.seek(0)
@@ -3512,6 +3577,17 @@ def shop_ledger_export(request):
         content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     resp['Content-Disposition'] = 'attachment; filename="shop_ledger.xlsx"'
     return resp
+
+
+def _dec(value):
+    """明细汇总用的宽松十进制解析：兼容原始行的字符串/货币符号/千分位。"""
+    s = str(value if value is not None else '').strip().replace(',', '').replace('¥', '')
+    if not s:
+        return Decimal('0')
+    try:
+        return Decimal(s)
+    except (InvalidOperation, ValueError):
+        return Decimal('0')
 
 
 @login_required
@@ -3530,10 +3606,21 @@ def shop_order_detail(request, pk):
             'discount': raw.get('折扣') or '', 'paid_amount': raw.get('实付额') or '',
             'refund_amount': raw.get('退款额') or '',
         }]
+    summary_fields = ('qty', 'subtotal', 'discount', 'discounted_subtotal',
+                      'paid_amount', 'refund_amount')
+    detail_summary = {}
+    for field in summary_fields:
+        if details:
+            detail_summary[field] = sum(_dec(getattr(d, field, 0)) for d in details)
+        elif raw_rows:
+            detail_summary[field] = sum(_dec(d.get(field, 0)) for d in raw_rows)
+        else:
+            detail_summary[field] = Decimal('0')
     role = get_user_role(request.user)
     can_edit = role in (ROLE_ADMIN, ROLE_EXECUTIVE, ROLE_DEPARTMENT)
     return render(request, 'books/shop_order_detail.html', {
         'order': o, 'details': details, 'raw_rows': raw_rows,
+        'detail_summary': detail_summary,
         'payments': o.payments.all(), 'raw': o.raw_row.data if o.raw_row else {},
         'can_edit': can_edit, 'role': role,
         'next': request.get_full_path(),
@@ -3544,7 +3631,6 @@ def shop_order_detail(request, pk):
 @require_roles(ROLE_ADMIN, ROLE_EXECUTIVE, ROLE_DEPARTMENT)
 def shop_roundoff(request, pk):
     """订单抹零：只允许 0 ≤ round_off ≤ 当前净额+原抹零。"""
-    from decimal import Decimal, InvalidOperation
     o = get_object_or_404(visible_order_queryset(request.user, Order.objects.all()), pk=pk)
     try:
         value = Decimal(request.POST.get('round_off', '0') or '0')

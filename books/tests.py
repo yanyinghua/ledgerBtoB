@@ -3874,14 +3874,17 @@ class B2bShopLedgerTest(TestCase):
         self._order()
         r = self.client.get('/shop/ledger/')
         self.assertEqual(r.status_code, 200)
-        for h in ['单据类型', '店铺名称', '订单id', '金额', '毛利', '毛利率', '业务主管', '区域']:
+        for h in ['单据类型', '店铺名称', '订单id', '期初余额', '借方金额', '贷方金额',
+                  '余额', '毛利', '毛利率', '业务主管', '区域']:
             self.assertContains(r, h)
         resp = self.client.get('/shop/ledger/export/')
         self.assertEqual(resp.status_code, 200)
         wb = openpyxl.load_workbook(BytesIO(resp.content))
         headers = [c.value for c in wb.active[1]]
-        self.assertEqual(len(headers), 15)
+        self.assertEqual(len(headers), 18)
         self.assertEqual(headers[0], '单据类型')
+        self.assertEqual(headers[4:8], ['期初余额', '借方金额', '贷方金额', '余额'])
+        self.assertEqual(list(wb.active.values)[-1][0], '合计')
 
     def test_shop_ledger_includes_receipt_rows(self):
         import openpyxl
@@ -3906,7 +3909,9 @@ class B2bShopLedgerTest(TestCase):
         self.assertIn('订单', types)
         self.assertIn('回款', types)
         receipt_row = [row for row in rows[1:] if row[0] == '回款'][0]
-        self.assertEqual(float(receipt_row[4]), 88.5)
+        self.assertEqual(float(receipt_row[6]), 88.5)  # 贷方金额
+        self.assertEqual(float(receipt_row[5]), 0)     # 回款行借方为 0
+        self.assertEqual(float(receipt_row[4]), 0)     # 无期初余额
         self.assertEqual(receipt_row[2], 'PAY-R1')
 
     def test_shop_ledger_receipt_row_permission(self):
@@ -3931,6 +3936,112 @@ class B2bShopLedgerTest(TestCase):
         self.assertContains(resp, 'OD-OWN2')
         self.assertNotContains(resp, 'PAY-OTHER')
         self.assertNotContains(resp, '他人店')
+
+    def test_shop_ledger_debit_credit_and_running_balance(self):
+        self._order(external_order_no='B-1', shop_name='余额店', paid_amount=100,
+                    order_date=datetime.date(2026, 1, 1))
+        PaymentReceipt.objects.create(source_type='payment_detail', external_ref='R-1',
+                                      shop_name='余额店', amount=50,
+                                      pay_date=datetime.date(2026, 1, 2))
+        self._order(external_order_no='B-2', shop_name='余额店', paid_amount=200,
+                    order_date=datetime.date(2026, 1, 3))
+        resp = self.client.get('/shop/ledger/?shop_name=余额店')
+        rows = {r['order_no']: r for r in resp.context['orders']}
+        self.assertEqual(rows['B-1']['debit'], 100)
+        self.assertEqual(rows['B-1']['opening'], 0)
+        self.assertEqual(rows['B-1']['balance'], 100)
+        self.assertEqual(rows['R-1']['credit'], 50)
+        self.assertEqual(rows['R-1']['balance'], 50)
+        self.assertEqual(rows['B-2']['balance'], 250)
+        self.assertEqual(resp.context['summary']['closing'], 250)
+
+    def test_shop_ledger_opening_includes_prior_flows(self):
+        OpeningBalance.objects.create(unit_name='期初店', biz_type='其他', debit=500, credit=100,
+                                      occur_date=datetime.date(2025, 12, 31))
+        self._order(external_order_no='OLD-1', shop_name='期初店', paid_amount=60,
+                    order_date=datetime.date(2025, 12, 20))
+        PaymentReceipt.objects.create(source_type='payment_detail', external_ref='OLD-R',
+                                      shop_name='期初店', amount=30,
+                                      pay_date=datetime.date(2025, 12, 25))
+        self._order(external_order_no='NEW-1', shop_name='期初店', paid_amount=100,
+                    order_date=datetime.date(2026, 1, 10))
+        resp = self.client.get('/shop/ledger/?shop_name=期初店&date_from=2026-01-01')
+        rows = {r['order_no']: r for r in resp.context['orders']}
+        self.assertEqual(rows['NEW-1']['opening'], 430)
+        self.assertEqual(rows['NEW-1']['balance'], 530)
+        self.assertEqual(resp.context['summary']['opening'], 430)
+        # 无起始日：期初只取期初余额表，历史流水不并入
+        resp2 = self.client.get('/shop/ledger/?shop_name=期初店')
+        rows2 = {r['order_no']: r for r in resp2.context['orders']}
+        self.assertEqual(rows2['OLD-1']['opening'], 400)
+        self.assertEqual(rows2['NEW-1']['opening'], 400)
+
+    def test_shop_ledger_balance_stable_under_sort_and_pages(self):
+        for i in range(21):
+            self._order(external_order_no='S-%02d' % i, shop_name='排序店',
+                        paid_amount=i + 1,
+                        order_date=datetime.date(2026, 1, 1) + datetime.timedelta(days=i))
+        base = self.client.get('/shop/ledger/?shop_name=排序店')
+        expected = {r['order_no']: (r['opening'], r['balance'])
+                    for r in base.context['orders']}
+        resp = self.client.get('/shop/ledger/?shop_name=排序店&sort=balance&dir=asc')
+        self.assertEqual({r['order_no']: (r['opening'], r['balance'])
+                          for r in resp.context['orders']}, expected)
+        page2 = self.client.get('/shop/ledger/?shop_name=排序店&per_page=20&page=2')
+        for row in page2.context['orders']:
+            self.assertEqual((row['opening'], row['balance']), expected[row['order_no']])
+
+    def test_shop_ledger_export_summary_row(self):
+        self._order(external_order_no='E-1', shop_name='导出店', paid_amount=100,
+                    order_date=datetime.date(2026, 1, 1))
+        PaymentReceipt.objects.create(source_type='payment_detail', external_ref='E-R1',
+                                      shop_name='导出店', amount=40,
+                                      pay_date=datetime.date(2026, 1, 2))
+        resp = self.client.get('/shop/ledger/export/?shop_name=导出店')
+        import openpyxl
+        from io import BytesIO
+        rows = list(openpyxl.load_workbook(BytesIO(resp.content)).active.values)
+        total = rows[-1]
+        self.assertEqual(total[0], '合计')
+        self.assertEqual(float(total[5]), 100)
+        self.assertEqual(float(total[6]), 40)
+        self.assertEqual(float(total[7]), 60)
+
+    def test_order_detail_summary_row(self):
+        o = self._order()
+        OrderDetail.objects.create(order=o, detail_no='D-S1', goods_name='商品甲', qty=2,
+                                   unit_price=10, subtotal=20, discount=1,
+                                   discounted_subtotal=19, paid_amount=19, refund_amount=0,
+                                   row_index=0)
+        OrderDetail.objects.create(order=o, detail_no='D-S2', goods_name='商品乙', qty=3,
+                                   unit_price=10, subtotal=30, discount=2,
+                                   discounted_subtotal=28, paid_amount=28, refund_amount=1,
+                                   row_index=1)
+        resp = self.client.get('/shop/order/%s/' % o.pk)
+        self.assertEqual(resp.status_code, 200)
+        s = resp.context['detail_summary']
+        self.assertEqual(s['qty'], 5)
+        self.assertEqual(s['subtotal'], 50)
+        self.assertEqual(s['paid_amount'], 47)
+        self.assertEqual(s['refund_amount'], 1)
+        self.assertContains(resp, '汇总')
+        self.assertContains(resp, '¥47.00')
+
+    def test_order_detail_summary_row_from_raw_values(self):
+        upload = SourceUpload.objects.create(source_type='lakala_order', file_name='raw.xlsx')
+        raw = RawImportRow.objects.create(
+            source_upload=upload,
+            data={'商品名': '原始商品', '数量': '2', '单价': '¥30.00',
+                  '小计': '¥60.00', '折扣': '¥2.00', '实付额': '¥58.00', '退款额': ''})
+        o = self._order(external_order_no='OD-RAW')
+        o.raw_row = raw
+        o.save(update_fields=['raw_row'])
+        resp = self.client.get('/shop/order/%s/' % o.pk)
+        s = resp.context['detail_summary']
+        self.assertEqual(s['qty'], 2)
+        self.assertEqual(s['subtotal'], 60)
+        self.assertEqual(s['paid_amount'], 58)
+        self.assertEqual(s['refund_amount'], 0)
 
     def test_order_detail_penetration_and_roundoff(self):
         o = self._order()
