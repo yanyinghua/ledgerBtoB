@@ -2995,12 +2995,12 @@ def accountname_review(request):
 
 @require_admin
 def import_lakala(request):
-    """管理员：上传拉卡拉订单 Excel，走 B2B Order 导入。"""
+    """管理员：上传拉卡拉订单 Excel(.xlsx) 或 CSV（汇总/明细自动识别）。"""
     from books.imports.lakala import run_import_lakala
     if request.method == 'POST':
         f = request.FILES.get('file')
         if not f:
-            messages.error(request, '请选择 Excel 文件。')
+            messages.error(request, '请选择 Excel 或 CSV 文件。')
         else:
             upload = run_import_lakala('lakala_order', f, request.user)
             if upload.status == 'failed':

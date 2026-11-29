@@ -1,7 +1,7 @@
 {% extends 'books/base.html' %}
 {% block title %}导入拉卡拉订单 - B2B往来账系统{% endblock %}
 {% block content %}
-<h5 class="mb-3">导入拉卡拉订单（Excel .xlsx）</h5>
+<h5 class="mb-3">导入拉卡拉订单（.xlsx / .csv，自动识别汇总与明细）</h5>
 {% if messages %}
   {% for m in messages %}<div class="alert alert-{{ m.tags|default:'info' }}">{{ m }}</div>{% endfor %}
 {% endif %}
@@ -11,8 +11,8 @@
       {% csrf_token %}
       <div class="mb-3">
         <label class="form-label">订单表文件</label>
-        <input type="file" name="file" class="form-control" accept=".xlsx" required>
-        <div class="form-text">仅支持 .xlsx。列名通过「基础数据 → 列映射」配置，占位映射已就绪。</div>
+        <input type="file" name="file" class="form-control" accept=".xlsx,.csv" required>
+        <div class="form-text">支持 .xlsx / .csv；汇总（一单一行）与明细（一单多行）自动识别，无需选择。推荐直接传 CSV：不要用 Excel 打开 CSV 后另存为 xlsx，19 位订单号会丢精度。列名通过「基础数据 → 列映射」配置。</div>
       </div>
       <button type="submit" class="btn btn-primary">导入</button>
       <a href="{% url 'order_list' %}" class="btn btn-outline-secondary">查看订单</a>

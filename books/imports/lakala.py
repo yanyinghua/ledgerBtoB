@@ -80,6 +80,14 @@ def iter_raw_rows(file_obj, mappings):
         yield from _iter_lakala_rows(xls, mappings)
 
 
+def _clean_order_no(value):
+    """去掉汇总 CSV 为强制文本加的单个前导单引号/首尾空白，保留字符串（不转数字）。"""
+    s = str(value or '').strip()
+    if s.startswith("'"):
+        s = s[1:].strip()
+    return s
+
+
 def merge_detail_rows(raws, mappings):
     """明细级 CSV：按订单号分组，产出 (订单头, 明细行列表)。
 
@@ -95,7 +103,7 @@ def merge_detail_rows(raws, mappings):
         key = ''
         for c in order_cols:
             if str(raw.get(c, '')).strip():
-                key = str(raw[c]).strip()
+                key = _clean_order_no(raw.get(c))
                 break
         if not key:
             key = _canon_hash(raw)  # 无订单号则各行独立
@@ -184,7 +192,7 @@ def _infer_direction(fields, raw):
 def _build_order(source_type, raw, mappings, upload, stats=None, details=None):
     fields = extract_fields(raw, mappings)
     raw_name = str(fields.get('counterparty_raw_name', '')).strip()
-    order_no = str(fields.get('order_no', '')).strip()
+    order_no = _clean_order_no(fields.get('order_no'))
     if not raw_name and not order_no:
         if stats is not None:
             stats['no_key'] = stats.get('no_key', 0) + 1

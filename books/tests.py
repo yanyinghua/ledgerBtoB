@@ -5,6 +5,7 @@ import datetime
 from unittest import skipIf
 from django.test import TestCase, Client, RequestFactory
 from django.core.management import call_command
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.contrib.auth.models import User, Group
 from django.urls import reverse
 from django.db import connections
@@ -3495,20 +3496,22 @@ class B2bRealCsvMappingTest(TestCase):
 
     CSV_HEADER = ('订单Id,运单ID,店铺Id,客户Id,客户名称,支付Id,片区Id,状态,商品总额,总折扣,'
                   '订单总额,订单成本,线上支付-退款额,到货付款-退货额,订单实收款,下单时间,'
-                  '编辑时间,支付时间,完成时间,支付方式,支付通道,收货人,商品名,货主Id')
+                  '编辑时间,支付时间,完成时间,支付方式,支付通道,收货人,商品名,货主Id,'
+                  '明细Id,数量,单价,小计,实付额')
     CSV_ROW1 = ('ORD9001,WAY1,SHOP1,CUST1,测试店铺,PAY1,AREA1,5-已完成,327.40,16.40,'
                 '327.40,295.06,0,0,311.00,2026-11-19 23:17:49,,2026-11-19 23:18:02,,'
-                '先款后货,微信B2b支付,测试店铺,商品A,OWNER1')
+                '先款后货,微信B2b支付,测试店铺,商品A,OWNER1,D1,1,163.70,163.70,155.50')
     CSV_ROW2 = ('ORD9001,WAY1,SHOP1,CUST1,测试店铺,PAY1,AREA1,5-已完成,327.40,16.40,'
                 '327.40,295.06,0,0,311.00,2026-11-19 23:17:49,,2026-11-19 23:18:02,,'
-                '先款后货,微信B2b支付,测试店铺,商品B,OWNER1')
+                '先款后货,微信B2b支付,测试店铺,商品B,OWNER1,D2,1,163.70,163.70,155.50')
 
     def setUp(self):
-        from books.management.commands.init_books import LAKALA_MAPPINGS
+        from books.management.commands.init_books import LAKALA_MAPPINGS, LAKALA_DETAIL_MAPPINGS
         from books.models import ColumnMappingConfig as _CMC, Operator as _Op, MappingStep as _MS
         # 清理占位映射，避免同 target 多别名干扰（order 小的优先，真实列名应最小）
         _CMC.objects.filter(source_type='lakala_order').delete()
-        for src, tgt, steps, order in LAKALA_MAPPINGS['lakala_order']:
+        all_mappings = LAKALA_MAPPINGS['lakala_order'] + LAKALA_DETAIL_MAPPINGS['lakala_order']
+        for src, tgt, steps, order in all_mappings:
             m = _CMC.objects.create(source_type='lakala_order', source_column=src,
                                     target_field=tgt, is_active=True, order=order)
             for i, (op_key, params) in enumerate(steps):
@@ -3532,6 +3535,69 @@ class B2bRealCsvMappingTest(TestCase):
         self.assertEqual(o.platform_customer_id, 'CUST1')
         self.assertIn('商品A', o.goods_summary)
         self.assertIn('商品B', o.goods_summary)
+        dts = list(OrderDetail.objects.filter(order=o).order_by('row_index'))
+        self.assertEqual(len(dts), 2)
+        self.assertEqual([d.detail_no for d in dts], ['D1', 'D2'])
+        self.assertEqual([d.goods_name for d in dts], ['商品A', '商品B'])
+        self.assertEqual(dts[0].qty, _Decimal('1'))
+        self.assertEqual(dts[0].unit_price, _Decimal('163.70'))
+        self.assertEqual(dts[0].subtotal, _Decimal('163.70'))
+        self.assertEqual(dts[0].paid_amount, _Decimal('155.50'))
+        self.assertEqual(dts[1].paid_amount, _Decimal('155.50'))
+        self.assertEqual(dts[1].owner_id, 'OWNER1')
+
+    def test_web_import_lakala_accepts_csv(self):
+        user = User.objects.create_superuser('csv_web_admin', 'csv@example.com', 'pw')
+        self.client.force_login(user)
+        content = (self.CSV_HEADER + '\n' + self.CSV_ROW1 + '\n' + self.CSV_ROW2 + '\n').encode('utf-8-sig')
+        upload = SimpleUploadedFile('orders.csv', content, content_type='text/csv')
+        resp = self.client.post(reverse('import_lakala'), {'file': upload})
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, '导入完成')
+        self.assertEqual(SourceUpload.objects.count(), 1)
+        self.assertEqual(SourceUpload.objects.first().status, 'success')
+        self.assertEqual(_Order.objects.count(), 1)
+
+    def test_web_import_lakala_still_accepts_xlsx(self):
+        user = User.objects.create_superuser('xlsx_web_admin', 'xlsx@example.com', 'pw')
+        self.client.force_login(user)
+        wb = _openpyxl2.Workbook()
+        ws = wb.active
+        for row in (self.CSV_HEADER, self.CSV_ROW1, self.CSV_ROW2):
+            ws.append(row.split(','))
+        from io import BytesIO as _BytesIO
+        buf = _BytesIO()
+        wb.save(buf)
+        upload = SimpleUploadedFile('orders.xlsx', buf.getvalue(),
+                                    content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        resp = self.client.post(reverse('import_lakala'), {'file': upload})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(SourceUpload.objects.first().status, 'success')
+        self.assertEqual(_Order.objects.count(), 1)
+
+    def test_summary_csv_quoted_id_splits_details(self):
+        """汇总 CSV：id 带前导单引号，订单号应保留纯字符串且复合列拆成多条明细。"""
+        from books.imports.lakala import run_import_lakala as _run
+        header = ('#,id,详情,销售标题,商品名,明细id,规格编码,条码,金额,客户,下单时间')
+        row = ("1,'3562081813994110976,链接,"
+               "￥10.00/件 × 2 ￥20.00，￥5.00/件 × 1 ￥5.00,"
+               "商品A，商品B,D1，D2,SKU1，SKU2,B1，B2,实收￥25.00,测试店铺,2026-11-20 10:00:00")
+        content = (header + '\n' + row + '\n').encode('utf-8-sig')
+        up = _run('lakala_order', _NamedBytes2(content, 'summary.csv'),
+                  User.objects.create_user('summary_csv_user', password='x'))
+        self.assertEqual(up.status, 'success')
+        self.assertEqual(_Order.objects.count(), 1)
+        o = _Order.objects.first()
+        self.assertEqual(o.external_order_no, '3562081813994110976')
+        self.assertEqual(o.paid_amount, _Decimal('25.00'))
+        dts = list(OrderDetail.objects.filter(order=o).order_by('row_index'))
+        self.assertEqual(len(dts), 2)
+        self.assertEqual([d.goods_name for d in dts], ['商品A', '商品B'])
+        self.assertEqual([d.detail_no for d in dts], ['D1', 'D2'])
+        self.assertEqual(dts[0].qty, _Decimal('2'))
+        self.assertEqual(dts[0].unit_price, _Decimal('10.00'))
+        self.assertEqual(dts[0].subtotal, _Decimal('20.00'))
+        self.assertEqual(dts[1].subtotal, _Decimal('5.00'))
 
 
 # ===========================================================================
