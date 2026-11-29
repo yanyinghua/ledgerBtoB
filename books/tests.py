@@ -4191,6 +4191,83 @@ class B2bShopLedgerTest(TestCase):
         self.assertIsNotNone(r.edited_at)
         self.assertTrue(OperationLog.objects.filter(action='编辑回款店铺名称').exists())
 
+    def test_receipt_payer_account_filter(self):
+        PaymentReceipt.objects.create(source_type='payment_detail', external_ref='F1',
+                                      amount=1, payer_account='6222021234567890')
+        PaymentReceipt.objects.create(source_type='payment_detail', external_ref='F2',
+                                      amount=2, payer_account='88881234')
+        PaymentReceipt.objects.create(source_type='payment_detail', external_ref='F3', amount=3)
+        resp = self.client.get('/shop/receipts/?payer_account=6222')
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, '6222021234567890')
+        self.assertNotContains(resp, '88881234')
+        self.assertContains(resp, 'name="payer_account"')
+        self.assertEqual(resp.context['filters']['payer_account'], '6222')
+
+    def test_receipt_bulk_shop_name_save_selected_only(self):
+        r1 = PaymentReceipt.objects.create(source_type='payment_detail', external_ref='B1', amount=1)
+        r2 = PaymentReceipt.objects.create(source_type='payment_detail', external_ref='B2', amount=2)
+        r3 = PaymentReceipt.objects.create(source_type='payment_detail', external_ref='B3', amount=3)
+        resp = self.client.post('/shop/receipts/bulk-edit/', {
+            'ids': [r1.pk, r2.pk], 'shop_name': '统一店', 'next': '/shop/receipts/',
+        })
+        self.assertEqual(resp.status_code, 302)
+        for r in (r1, r2):
+            r.refresh_from_db()
+            self.assertEqual(r.shop_name, '统一店')
+            self.assertEqual(r.edited_by, self.admin)
+            self.assertIsNotNone(r.edited_at)
+        r3.refresh_from_db()
+        self.assertEqual(r3.shop_name, '')
+        log = OperationLog.objects.filter(action='批量编辑回款店铺名称').first()
+        self.assertIsNotNone(log)
+        self.assertIn(str(r1.pk), log.detail)
+        self.assertIn(str(r2.pk), log.detail)
+        self.assertNotIn(str(r3.pk), log.detail)
+
+    def test_receipt_bulk_edit_ignores_out_of_scope_and_bad_ids(self):
+        ra = PaymentReceipt.objects.create(source_type='payment_detail', external_ref='S1',
+                                           amount=1, payer_account='111111')
+        rb = PaymentReceipt.objects.create(source_type='payment_detail', external_ref='S2',
+                                           amount=2, payer_account='222222')
+        resp = self.client.post('/shop/receipts/bulk-edit/', {
+            'ids': [ra.pk, rb.pk, 'abc', '999999'], 'shop_name': '范围店',
+            'next': '/shop/receipts/?payer_account=111111',
+        })
+        self.assertEqual(resp.status_code, 302)
+        ra.refresh_from_db(); rb.refresh_from_db()
+        self.assertEqual(ra.shop_name, '范围店')
+        self.assertEqual(rb.shop_name, '')
+
+    def test_receipt_bulk_edit_non_admin_rejected(self):
+        r = PaymentReceipt.objects.create(source_type='payment_detail', external_ref='P1', amount=1)
+        u = User.objects.create_user('receipt_no_perm', password='pw')
+        c = Client()
+        c.force_login(u)
+        resp = c.post('/shop/receipts/bulk-edit/', {
+            'ids': [r.pk], 'shop_name': '无权限', 'next': '/shop/receipts/',
+        })
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(resp.url, '/')
+        r.refresh_from_db()
+        self.assertEqual(r.shop_name, '')
+
+    def test_receipt_bulk_edit_no_selection_and_clear(self):
+        r = PaymentReceipt.objects.create(source_type='payment_detail', external_ref='C1',
+                                          amount=1, shop_name='原店铺')
+        before = OperationLog.objects.filter(action='批量编辑回款店铺名称').count()
+        resp = self.client.post('/shop/receipts/bulk-edit/', {
+            'shop_name': '空选择', 'next': '/shop/receipts/',
+        })
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(OperationLog.objects.filter(action='批量编辑回款店铺名称').count(), before)
+        resp = self.client.post('/shop/receipts/bulk-edit/', {
+            'ids': [r.pk], 'shop_name': '', 'next': '/shop/receipts/',
+        })
+        self.assertEqual(resp.status_code, 302)
+        r.refresh_from_db()
+        self.assertEqual(r.shop_name, '')
+
     def test_backfill_head_fields_from_source_csv(self):
         o = Order.objects.create(source_type='lakala_order',
                                  external_order_no='CSVHEAD-TEST',

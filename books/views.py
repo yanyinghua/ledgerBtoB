@@ -15,12 +15,12 @@ from django.core.paginator import Paginator
 import pandas as pd
 from django.db.models import Q, Sum, Count, F, Window, Min, Max, Case, When, Value, IntegerField
 from django.db import transaction, IntegrityError
-from django.http import HttpResponse, JsonResponse
+from django.http import HttpResponse, JsonResponse, QueryDict
 from django.contrib import messages
 from django.views.decorators.http import require_POST, require_GET
 from django.utils import timezone
 from django.utils.http import urlencode
-from urllib.parse import quote as urlquote
+from urllib.parse import quote as urlquote, urlparse
 
 from books.models import (
     SourceUpload, MasterRecord, OpeningBalance, AcceptanceOpeningBalance, SOURCE_TYPE_CHOICES,
@@ -3685,24 +3685,38 @@ def shop_suggest(request):
     return JsonResponse({'results': results}, json_dumps_params={'ensure_ascii': False})
 
 
-@login_required
-def shop_receipt_list(request):
-    """回款表管理：显示账户类型/店铺名/编辑人，可编辑店铺名称。"""
-    qs = PaymentReceipt.objects.select_related('receiving_account', 'entity', 'edited_by', 'owner')
-    filters = {
-        'shop_name': request.GET.get('shop_name', '').strip(),
-        'payer': request.GET.get('payer', '').strip(),
-        'date_from': request.GET.get('date_from', '').strip(),
-        'date_to': request.GET.get('date_to', '').strip(),
+def _shop_receipt_filters(params):
+    """回款管理筛选条件（GET 或批量保存时从 next 解析出的 QueryDict）。"""
+    return {
+        'shop_name': (params.get('shop_name') or '').strip(),
+        'payer': (params.get('payer') or '').strip(),
+        'payer_account': (params.get('payer_account') or '').strip(),
+        'date_from': (params.get('date_from') or '').strip(),
+        'date_to': (params.get('date_to') or '').strip(),
     }
+
+
+def _shop_receipt_queryset(filters):
+    """按筛选条件构造回款查询集，列表与批量保存共用（保证批量范围不越界）。"""
+    qs = PaymentReceipt.objects.select_related('receiving_account', 'entity', 'edited_by', 'owner')
     if filters['shop_name']:
         qs = qs.filter(shop_name__icontains=filters['shop_name'])
     if filters['payer']:
         qs = qs.filter(payer_name__icontains=filters['payer'])
+    if filters['payer_account']:
+        qs = qs.filter(payer_account__icontains=filters['payer_account'])
     if filters['date_from']:
         qs = qs.filter(pay_date__gte=filters['date_from'])
     if filters['date_to']:
         qs = qs.filter(pay_date__lte=filters['date_to'])
+    return qs
+
+
+@login_required
+def shop_receipt_list(request):
+    """回款表管理：显示账户类型/店铺名/编辑人，可编辑店铺名称。"""
+    filters = _shop_receipt_filters(request.GET)
+    qs = _shop_receipt_queryset(filters)
     summary = qs.aggregate(cnt=Count('id'), amount=Sum('amount'))
     page_obj = Paginator(qs.order_by('-pay_date', '-id'), 50).get_page(request.GET.get('page'))
     qd = request.GET.copy(); qd.pop('page', None)
@@ -3728,6 +3742,47 @@ def shop_receipt_edit(request, pk):
                   target_id=str(pk), detail=f'{old} → {r.shop_name}', request=request)
     messages.success(request, '店铺名称已保存。')
     return redirect(request.POST.get('next') or 'shop_receipt_list')
+
+
+@require_POST
+@require_roles(ROLE_ADMIN, ROLE_EXECUTIVE)
+def shop_receipt_bulk_edit(request):
+    """批量填入店铺名称：只改勾选且在当前筛选范围内的记录。"""
+    next_url = request.POST.get('next') or ''
+    if not next_url.startswith('/') or next_url.startswith('//'):
+        next_url = reverse('shop_receipt_list')
+    params = QueryDict(urlparse(next_url).query)
+    ids = {int(v) for v in request.POST.getlist('ids') if str(v).isdigit()}
+    if not ids:
+        messages.error(request, '请先勾选需要修改的回款记录。')
+        return redirect(next_url)
+
+    shop_name = (request.POST.get('shop_name') or '').strip()
+    now = timezone.now()
+    changed = []
+    with transaction.atomic():
+        scope = _shop_receipt_queryset(_shop_receipt_filters(params)).filter(pk__in=ids)
+        for r in scope:
+            old = r.shop_name
+            if old == shop_name:
+                continue
+            r.shop_name = shop_name
+            r.edited_by = request.user
+            r.edited_at = now
+            r.save(update_fields=['shop_name', 'edited_by', 'edited_at', 'updated_at'])
+            changed.append((r.pk, old))
+
+    if changed:
+        # target_id 是 varchar(100)，完整 id 与原值写入 detail（TextField）
+        log_operation(request.user, '批量编辑回款店铺名称', target_type='PaymentReceipt',
+                      target_id='、'.join(str(pk) for pk, _ in changed),
+                      detail=f'统一设为「{shop_name}」；共 {len(changed)} 条；原值：'
+                             + '；'.join(f'{pk}:{old or "空"}' for pk, old in changed),
+                      request=request)
+        messages.success(request, f'已批量保存 {len(changed)} 条回款的店铺名称。')
+    else:
+        messages.info(request, '勾选记录的店铺名称没有变化，未做修改。')
+    return redirect(next_url)
 
 
 class ShopRegistryListView(LoginRequiredMixin, ListView):

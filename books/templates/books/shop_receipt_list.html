@@ -8,21 +8,34 @@
   <form method="get" class="row g-2">
     <div class="col-auto"><input list="shop_list" name="shop_name" class="form-control" value="{{ filters.shop_name }}" placeholder="店铺名称" autocomplete="off" data-shop-suggest data-suggest-url="{% url 'shop_suggest' %}"></div>
     <div class="col-auto"><input name="payer" class="form-control" value="{{ filters.payer }}" placeholder="付款人"></div>
+    <div class="col-auto"><input name="payer_account" class="form-control" value="{{ filters.payer_account }}" placeholder="付款账号"></div>
     <div class="col-auto"><input type="date" name="date_from" class="form-control" value="{{ filters.date_from }}"></div>
     <div class="col-auto"><input type="date" name="date_to" class="form-control" value="{{ filters.date_to }}"></div>
     <div class="col-auto"><button class="btn btn-primary btn-sm">筛选</button></div>
   </form>
 </div></div>
 <div class="alert alert-light py-2 mb-2">共 <strong>{{ summary.cnt }}</strong> 笔 ｜ 金额 <strong>{{ summary.amount|cny }}</strong></div>
+{% if can_edit %}
+<form id="bulk-form" method="post" action="{% url 'shop_receipt_bulk_edit' %}" class="card shadow-sm mb-3"><div class="card-body">
+  {% csrf_token %}<input type="hidden" name="next" value="{{ request.get_full_path }}">
+  <div class="d-flex gap-2 align-items-center flex-wrap">
+    <input list="shop_list" name="shop_name" class="form-control" style="max-width:320px" placeholder="统一店铺名称（留空则清空）" autocomplete="off" data-shop-suggest data-suggest-url="{% url 'shop_suggest' %}">
+    <button class="btn btn-primary btn-sm">批量保存勾选行</button>
+    <span class="text-muted small">仅修改下方已勾选且符合当前筛选条件的记录</span>
+  </div>
+</div></form>
+{% endif %}
 <div class="table-responsive">
   <table class="table table-sm table-striped table-bordered align-middle">
     <thead class="table-light"><tr>
+      {% if can_edit %}<th>选择</th>{% endif %}
       <th>收款账户类型</th><th>收款日期</th><th class="text-end">金额</th><th>付款人</th>
       <th>付款账号</th><th>店铺名称</th><th>编辑人</th><th>编辑时间</th><th></th>
     </tr></thead>
     <tbody>
     {% for r in rows %}
       <tr>
+        {% if can_edit %}<td><input type="checkbox" name="ids" value="{{ r.pk }}" form="bulk-form" class="form-check-input" aria-label="选择本行"></td>{% endif %}
         <td>{{ r.account_type }}</td>
         <td>{{ r.pay_date|date:'Y-m-d'|default:'-' }}</td>
         <td class="text-end">{{ r.amount|cny }}</td>
@@ -42,7 +55,7 @@
         <td><span class="badge bg-secondary small">{{ r.match_status }}</span></td>
       </tr>
     {% empty %}
-      <tr><td colspan="9" class="text-muted text-center py-4">暂无回款记录。</td></tr>
+      <tr><td colspan="{% if can_edit %}10{% else %}9{% endif %}" class="text-muted text-center py-4">暂无回款记录。</td></tr>
     {% endfor %}
     </tbody>
   </table>
