@@ -1274,12 +1274,20 @@ class PaymentReceipt(models.Model):
 # 店铺往来账：字典 / 催款 / 对账单
 # ===========================================================================
 class ShopBusinessRegistry(models.Model):
-    """店铺名与工商登记名称、统一社会信用代码字典。"""
+    """店铺基础数据：店铺名与工商登记、信用代码及常用维护字段。"""
     shop_name = models.CharField('店铺名称', max_length=200, unique=True)
     registered_name = models.CharField('工商登记名称', max_length=300, blank=True)
     credit_code = models.CharField('统一社会信用代码', max_length=30, blank=True, db_index=True)
     entity = models.ForeignKey(CustomerEntity, null=True, blank=True, on_delete=models.SET_NULL,
                                related_name='shop_registries', verbose_name='客户主体')
+    platform = models.CharField('平台/渠道', max_length=50, blank=True, default='', db_index=True)
+    salesperson = models.ForeignKey(SalespersonProfile, null=True, blank=True,
+                                    on_delete=models.SET_NULL, related_name='shop_registries',
+                                    verbose_name='业务员')
+    region = models.CharField('区域', max_length=100, blank=True, default='')
+    contact = models.CharField('联系人', max_length=100, blank=True, default='')
+    is_active = models.BooleanField('启用', default=True)
+    remark = models.TextField('备注', blank=True, default='')
     source = models.CharField('来源', max_length=20, blank=True)
     created_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL,
                                    related_name='created_registries', verbose_name='创建人')
@@ -1289,12 +1297,15 @@ class ShopBusinessRegistry(models.Model):
     updated_at = models.DateTimeField('更新时间', auto_now=True)
 
     class Meta:
-        verbose_name = '店铺工商字典'
-        verbose_name_plural = '店铺工商字典'
+        verbose_name = '店铺基础数据'
+        verbose_name_plural = '店铺基础数据'
         ordering = ['shop_name']
         constraints = [
             models.UniqueConstraint(fields=['credit_code'], condition=models.Q(credit_code__gt=''),
                                     name='uniq_shop_credit_code'),
+        ]
+        indexes = [
+            models.Index(fields=['is_active', 'shop_name'], name='shopreg_active_name_idx'),
         ]
 
     def __str__(self):

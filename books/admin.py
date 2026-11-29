@@ -474,9 +474,11 @@ class OrderDetailAdmin(admin.ModelAdmin):
 
 @admin.register(ShopBusinessRegistry)
 class ShopBusinessRegistryAdmin(admin.ModelAdmin):
-    list_display = ('shop_name', 'registered_name', 'credit_code', 'entity', 'source', 'updated_by')
-    search_fields = ('shop_name', 'registered_name', 'credit_code')
-    raw_id_fields = ('entity',)
+    list_display = ('shop_name', 'registered_name', 'credit_code', 'entity', 'platform',
+                    'salesperson', 'region', 'is_active', 'source', 'updated_by')
+    search_fields = ('shop_name', 'registered_name', 'credit_code', 'platform', 'region', 'contact')
+    list_filter = ('is_active', 'platform')
+    raw_id_fields = ('entity', 'salesperson')
 
 
 @admin.register(CollectionReminder)

@@ -17,7 +17,7 @@
       </div>
       <div class="col-6 col-md-2">
         <label class="form-label">店铺名称</label>
-        <input name="shop_name" class="form-control" value="{{ filters.shop_name }}" placeholder="店铺">
+        <input name="shop_name" class="form-control" value="{{ filters.shop_name }}" placeholder="店铺" autocomplete="off" data-shop-suggest data-suggest-url="{% url 'shop_suggest' %}">
       </div>
       <div class="col-6 col-md-2">
         <label class="form-label">业务员</label>

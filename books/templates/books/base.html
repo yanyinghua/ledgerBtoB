@@ -60,7 +60,7 @@
         <li class="nav-item"><a class="nav-link" href="{% url 'shop_aging' %}">账期管理</a></li>
         <li class="nav-item"><a class="nav-link" href="{% url 'shop_statements' %}">对账单</a></li>
         <li class="nav-item"><a class="nav-link" href="{% url 'shop_invoice_list' %}">店铺开票</a></li>
-        <li class="nav-item"><a class="nav-link" href="{% url 'shop_registry_list' %}">店铺字典</a></li>
+        <li class="nav-item"><a class="nav-link" href="{% url 'shop_registry_list' %}">店铺基础数据</a></li>
         {% endif %}
         <li class="nav-item dropdown">
           <a class="nav-link dropdown-toggle" href="#" id="dataMenu" role="button"
@@ -123,6 +123,7 @@
 </div>
 
 <script src="{% static 'books/vendor/bootstrap.bundle.min.js' %}"></script>
+<script src="{% static 'books/shop_suggest.js' %}"></script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

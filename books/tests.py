@@ -3965,3 +3965,180 @@ class B2bShopLedgerTest(TestCase):
         c = Client(); c.force_login(u)
         self.assertEqual(c.get('/shop/order/%s/' % own.pk).status_code, 200)
         self.assertEqual(c.get('/shop/order/%s/' % other.pk).status_code, 404)
+
+
+class ShopBaseDataTest(TestCase):
+    """店铺基础数据：智能建议接口、新字段维护、导入与历史回填。"""
+
+    def setUp(self):
+        admin_grp, _ = Group.objects.get_or_create(name='管理员')
+        self.admin = User.objects.create_user('shop_base_admin', password='pw')
+        self.admin.groups.add(admin_grp)
+        self.admin.profile.account_status = '已授权'
+        self.admin.profile.save()
+        self.client = Client()
+        self.client.force_login(self.admin)
+
+    def test_shop_suggest_filters_active_and_matches_name_entity(self):
+        ent = CustomerEntity.objects.create(name='某某公司')
+        a = ShopBusinessRegistry.objects.create(shop_name='京东旗舰店', registered_name='京东商贸',
+                                                 credit_code='CODE-1', entity=ent)
+        ShopBusinessRegistry.objects.create(shop_name='天猫超市')
+        ShopBusinessRegistry.objects.create(shop_name='京东小店', is_active=False)
+        resp = self.client.get('/shop/suggest/?q=京东')
+        self.assertEqual(resp.status_code, 200)
+        values = [x['value'] for x in resp.json()['results']]
+        self.assertIn('京东旗舰店', values)
+        self.assertNotIn('京东小店', values)
+        self.assertEqual(values[0], '京东旗舰店')  # 前缀命中优先
+        self.assertNotIn('天猫超市', values)
+        row = resp.json()['results'][0]
+        self.assertEqual(set(row), {'pk', 'value', 'label', 'entity', 'registered_name'})
+        self.assertEqual(row['entity'], '某某公司')
+        self.assertIn('某某公司', row['label'])
+        by_entity = self.client.get('/shop/suggest/?q=某某公司').json()['results']
+        self.assertEqual([x['value'] for x in by_entity], ['京东旗舰店'])
+        by_code = self.client.get('/shop/suggest/?q=CODE-1').json()['results']
+        self.assertEqual([x['value'] for x in by_code], ['京东旗舰店'])
+
+    def test_shop_suggest_requires_login_and_caps_params(self):
+        ShopBusinessRegistry.objects.create(shop_name='甲店铺')
+        self.assertEqual(Client().get('/shop/suggest/?q=甲').status_code, 302)
+        for i in range(25):
+            ShopBusinessRegistry.objects.create(shop_name=f'批量店铺{i:02d}')
+        resp = self.client.get('/shop/suggest/?limit=999')
+        self.assertEqual(resp.status_code, 200)
+        self.assertLessEqual(len(resp.json()['results']), 20)
+        self.assertEqual(self.client.get('/shop/suggest/?q=' + '长' * 500).status_code, 200)
+
+    def test_shop_suggest_empty_query_browses_active(self):
+        ShopBusinessRegistry.objects.create(shop_name='乙店铺')
+        ShopBusinessRegistry.objects.create(shop_name='甲店铺')
+        ShopBusinessRegistry.objects.create(shop_name='停用店铺', is_active=False)
+        values = [x['value'] for x in self.client.get('/shop/suggest/').json()['results']]
+        self.assertEqual(values, ['甲店铺', '乙店铺'])
+
+    def test_registry_crud_new_fields(self):
+        sp = SalespersonProfile.objects.create(name='张三')
+        resp = self.client.get('/shop/registry/add/')
+        self.assertContains(resp, 'name="platform"')
+        resp = self.client.post('/shop/registry/add/', {
+            'shop_name': '新店铺', 'registered_name': '新店铺商贸', 'credit_code': 'CODE-9',
+            'platform': '拉卡拉', 'salesperson': sp.pk, 'region': '华南',
+            'contact': '李四', 'is_active': 'on', 'source': '手工', 'remark': '备注内容',
+        })
+        self.assertEqual(resp.status_code, 302)
+        obj = ShopBusinessRegistry.objects.get(shop_name='新店铺')
+        self.assertEqual(obj.platform, '拉卡拉')
+        self.assertEqual(obj.salesperson, sp)
+        self.assertEqual(obj.region, '华南')
+        self.assertEqual(obj.contact, '李四')
+        self.assertTrue(obj.is_active)
+        self.assertEqual(obj.created_by, self.admin)
+        self.assertTrue(OperationLog.objects.filter(action='新增店铺字典').exists())
+        resp = self.client.post(f'/shop/registry/{obj.pk}/edit/', {
+            'shop_name': '新店铺', 'region': '华北',
+        })
+        self.assertEqual(resp.status_code, 302)
+        obj.refresh_from_db()
+        self.assertEqual(obj.region, '华北')
+        self.assertFalse(obj.is_active)
+        self.assertEqual(obj.updated_by, self.admin)
+        self.assertTrue(OperationLog.objects.filter(action='编辑店铺字典').exists())
+        self.assertContains(self.client.get('/shop/registry/'), '平台/渠道')
+
+    def test_registry_search_covers_new_fields(self):
+        sp = SalespersonProfile.objects.create(name='张三')
+        ShopBusinessRegistry.objects.create(shop_name='检索店铺', platform='拉卡拉',
+                                             salesperson=sp, region='华南', contact='李四')
+        for q in ('拉卡拉', '华南', '张三', '李四'):
+            resp = self.client.get('/shop/registry/?q=' + q)
+            self.assertContains(resp, '检索店铺')
+
+    def test_import_new_columns_and_backward_compat(self):
+        import io
+        import openpyxl
+        SalespersonProfile.objects.create(name='张三')
+
+        def write(path, header, row):
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(header)
+            ws.append(row)
+            wb.save(path)
+
+        with tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False) as f:
+            path = f.name
+        try:
+            write(path, ['店铺', '工商登记名称', '统一社会信用代码', '平台/渠道', '业务员',
+                         '区域', '联系人', '启用', '备注'],
+                  ['导入店A', '工商A', 'CODE1', '拉卡拉', '张三', '华南', '李四', '是', '说明'])
+            call_command('import_shop_registry', '--file', path, stdout=io.StringIO())
+            obj = ShopBusinessRegistry.objects.get(shop_name='导入店A')
+            self.assertEqual(obj.platform, '拉卡拉')
+            self.assertEqual(obj.salesperson.name, '张三')
+            self.assertEqual(obj.region, '华南')
+            self.assertEqual(obj.contact, '李四')
+            self.assertTrue(obj.is_active)
+            self.assertEqual(obj.remark, '说明')
+            call_command('import_shop_registry', '--file', path, stdout=io.StringIO())
+            self.assertEqual(ShopBusinessRegistry.objects.filter(shop_name='导入店A').count(), 1)
+            # 旧三列表头不应抹掉已维护字段
+            write(path, ['店铺', '工商登记名称', '统一社会信用代码'],
+                  ['导入店A', '工商A2', 'CODE1'])
+            call_command('import_shop_registry', '--file', path, stdout=io.StringIO())
+            obj.refresh_from_db()
+            self.assertEqual(obj.platform, '拉卡拉')
+            self.assertEqual(obj.registered_name, '工商A2')
+            # dry-run 不写库
+            write(path, ['店铺', '工商登记名称'], ['仅预览店', '预览工商'])
+            call_command('import_shop_registry', '--file', path, '--dry-run', stdout=io.StringIO())
+            self.assertFalse(ShopBusinessRegistry.objects.filter(shop_name='仅预览店').exists())
+        finally:
+            os.remove(path)
+
+    def test_suggest_inputs_wired_on_pages(self):
+        for url in ('/shop/receipts/', '/shop/ledger/', '/shop/statements/'):
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 200, url)
+            self.assertContains(resp, 'data-shop-suggest')
+            self.assertContains(resp, '/shop/suggest/')
+        self.assertContains(self.client.get('/shop/receipts/'), 'id="shop_list"')
+        self.assertContains(self.client.get('/shop/statements/'), 'id="shop_list"')
+
+    def test_statement_create_accepts_suggested_shop(self):
+        ShopBusinessRegistry.objects.create(shop_name='建议店铺')
+        resp = self.client.post('/shop/statements/', {
+            'shop_name': '建议店铺', 'period_from': '2026-01-01', 'period_to': '2026-01-31',
+            'remark': '',
+        })
+        self.assertEqual(resp.status_code, 302)
+        st = ShopStatement.objects.get(shop_name='建议店铺')
+        self.assertRedirects(resp, f'/shop/statements/{st.pk}/')
+
+    def test_seed_shop_registry_from_orders_and_receipts(self):
+        import io
+        ent = CustomerEntity.objects.create(name='回填主体')
+        sp = SalespersonProfile.objects.create(name='回填业务员')
+        Order.objects.create(source_type='lakala_order', external_order_no='SEED-1',
+                             shop_name='回填店铺', total_amount=100, region='华东',
+                             customer_entity=ent, salesperson=sp)
+        PaymentReceipt.objects.create(source_type='payment_detail', external_ref='SEED-R1',
+                                      amount=100, shop_name='回填店铺', entity=ent)
+        ShopStatement.objects.create(letter_no='SEED-ST-1', shop_name='回填店铺',
+                                     period_from=datetime.date(2026, 1, 1),
+                                     period_to=datetime.date(2026, 1, 31), amount=100, entity=ent)
+        call_command('seed_shop_registry', '--dry-run', stdout=io.StringIO())
+        self.assertEqual(ShopBusinessRegistry.objects.count(), 0)
+        call_command('seed_shop_registry', stdout=io.StringIO())
+        obj = ShopBusinessRegistry.objects.get(shop_name='回填店铺')
+        self.assertEqual(obj.entity, ent)
+        self.assertEqual(obj.salesperson, sp)
+        self.assertEqual(obj.region, '华东')
+        self.assertEqual(obj.source, '历史回填')
+        obj.platform = '人工渠道'
+        obj.save(update_fields=['platform'])
+        call_command('seed_shop_registry', stdout=io.StringIO())
+        self.assertEqual(ShopBusinessRegistry.objects.count(), 1)
+        obj.refresh_from_db()
+        self.assertEqual(obj.platform, '人工渠道')

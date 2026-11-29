@@ -11,11 +11,11 @@ from django.shortcuts import render, redirect, get_object_or_404
 from django.urls import reverse_lazy, reverse
 from django.core.paginator import Paginator
 import pandas as pd
-from django.db.models import Q, Sum, Count, F, Window, Min, Max
+from django.db.models import Q, Sum, Count, F, Window, Min, Max, Case, When, Value, IntegerField
 from django.db import transaction, IntegrityError
 from django.http import HttpResponse, JsonResponse
 from django.contrib import messages
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_POST, require_GET
 from django.utils import timezone
 from django.utils.http import urlencode
 from urllib.parse import quote as urlquote
@@ -3515,8 +3515,41 @@ def shop_roundoff(request, pk):
 
 
 # ===========================================================================
-# 店铺往来账：回款管理 / 店铺工商字典 / 店铺开票记录
+# 店铺往来账：回款管理 / 店铺基础数据 / 店铺开票记录
 # ===========================================================================
+@login_required
+@require_GET
+def shop_suggest(request):
+    """店铺基础数据智能选择：按店名/工商名/客户主体检索，返回可回填的候选。"""
+    q = (request.GET.get('q') or '').strip()[:100]
+    try:
+        limit = int(request.GET.get('limit', 10))
+    except (TypeError, ValueError):
+        limit = 10
+    limit = max(1, min(limit, 20))
+    qs = ShopBusinessRegistry.objects.filter(is_active=True).select_related('entity')
+    if q:
+        qs = qs.filter(Q(shop_name__icontains=q) | Q(registered_name__icontains=q) |
+                       Q(credit_code__icontains=q) | Q(entity__name__icontains=q))
+        qs = qs.annotate(_prefix=Case(
+            When(shop_name__istartswith=q, then=Value(0)),
+            default=Value(1), output_field=IntegerField()))
+        qs = qs.order_by('_prefix', 'shop_name')
+    else:
+        qs = qs.order_by('shop_name')
+    results = []
+    for s in qs[:limit]:
+        entity_name = s.entity.name if s.entity_id else ''
+        results.append({
+            'pk': s.pk,
+            'value': s.shop_name,
+            'label': f'{s.shop_name} · {entity_name}' if entity_name else s.shop_name,
+            'entity': entity_name,
+            'registered_name': s.registered_name,
+        })
+    return JsonResponse({'results': results}, json_dumps_params={'ensure_ascii': False})
+
+
 @login_required
 def shop_receipt_list(request):
     """回款表管理：显示账户类型/店铺名/编辑人，可编辑店铺名称。"""
@@ -3569,20 +3602,28 @@ class ShopRegistryListView(LoginRequiredMixin, ListView):
     paginate_by = 50
 
     def get_queryset(self):
-        qs = ShopBusinessRegistry.objects.select_related('entity')
+        qs = ShopBusinessRegistry.objects.select_related('entity', 'salesperson')
         q = self.request.GET.get('q', '').strip()
         if q:
             qs = qs.filter(Q(shop_name__icontains=q) | Q(registered_name__icontains=q) |
-                           Q(credit_code__icontains=q))
+                           Q(credit_code__icontains=q) | Q(platform__icontains=q) |
+                           Q(region__icontains=q) | Q(contact__icontains=q) |
+                           Q(salesperson__name__icontains=q))
         return qs
+
+
+SHOP_REGISTRY_FIELDS = [
+    'shop_name', 'registered_name', 'credit_code', 'entity', 'platform', 'salesperson',
+    'region', 'contact', 'is_active', 'source', 'remark',
+]
 
 
 class ShopRegistryCreateView(AdminRequiredMixin, CreateView):
     model = ShopBusinessRegistry
-    fields = ['shop_name', 'registered_name', 'credit_code', 'entity', 'source']
+    fields = SHOP_REGISTRY_FIELDS
     template_name = 'books/data_form.html'
     success_url = reverse_lazy('shop_registry_list')
-    extra_context = {'title': '店铺工商字典', 'back': 'shop_registry_list'}
+    extra_context = {'title': '店铺基础数据', 'back': 'shop_registry_list'}
 
     def form_valid(self, form):
         form.instance.created_by = self.request.user
@@ -3595,10 +3636,10 @@ class ShopRegistryCreateView(AdminRequiredMixin, CreateView):
 
 class ShopRegistryUpdateView(AdminRequiredMixin, UpdateView):
     model = ShopBusinessRegistry
-    fields = ['shop_name', 'registered_name', 'credit_code', 'entity', 'source']
+    fields = SHOP_REGISTRY_FIELDS
     template_name = 'books/data_form.html'
     success_url = reverse_lazy('shop_registry_list')
-    extra_context = {'title': '店铺工商字典', 'back': 'shop_registry_list'}
+    extra_context = {'title': '店铺基础数据', 'back': 'shop_registry_list'}
 
     def form_valid(self, form):
         form.instance.updated_by = self.request.user

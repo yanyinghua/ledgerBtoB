@@ -9,7 +9,7 @@
   <form method="post" class="row g-2 align-items-end">
     {% csrf_token %}
     <div class="col-auto"><label class="form-label">店铺</label>
-      <input list="shop_list" name="shop_name" class="form-control" required placeholder="店铺名称"></div>
+      <input list="shop_list" name="shop_name" class="form-control" required placeholder="店铺名称" autocomplete="off" data-shop-suggest data-suggest-url="{% url 'shop_suggest' %}"></div>
     <div class="col-auto"><label class="form-label">起始日期</label><input type="date" name="period_from" class="form-control" required></div>
     <div class="col-auto"><label class="form-label">截止日期</label><input type="date" name="period_to" class="form-control" required></div>
     <div class="col-auto"><label class="form-label">备注</label><input name="remark" class="form-control"></div>
@@ -19,7 +19,7 @@
 </div></div>
 {% endif %}
 <form method="get" class="row g-2 mb-3">
-  <div class="col-auto"><input name="shop_name" class="form-control" value="{{ shop_name }}" placeholder="按店铺筛选"></div>
+  <div class="col-auto"><input name="shop_name" class="form-control" value="{{ shop_name }}" placeholder="按店铺筛选" autocomplete="off" data-shop-suggest data-suggest-url="{% url 'shop_suggest' %}"></div>
   <div class="col-auto"><button class="btn btn-outline-secondary btn-sm">筛选</button></div>
 </form>
 <div class="table-responsive">
