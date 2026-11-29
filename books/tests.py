@@ -4770,6 +4770,14 @@ class ProductAnalyticsTest(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertNotContains(resp, '薯片')
 
+    def test_name_fallback_for_summary_details(self):
+        OrderDetail.objects.create(
+            order=self.order, goods_id='', sku='', goods_name='薯片',
+            qty=1, unit_price=10, subtotal=10, paid_amount=10, refund_amount=0, row_index=2)
+        resp = self.client.get('/analytics/products/', {'view': 'match'})
+        self.assertEqual(resp.context['totals']['matched'], 2)
+        self.assertEqual(resp.context['totals']['unmatched'], 1)
+
     def test_region_brand_and_export(self):
         resp = self.client.get('/analytics/products/', {'view': 'region', 'group_by': 'brand'})
         self.assertEqual(resp.status_code, 200)

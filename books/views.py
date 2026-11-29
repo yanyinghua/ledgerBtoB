@@ -4229,6 +4229,10 @@ def _build_product_analytics(request):
     by_key = {p.match_key: p for p in products}
     goods_counts = Counter(p.goods_id for p in products)
     ambiguous = {g for g, c in goods_counts.items() if c > 1}
+    # 汇总 CSV 的明细没有商品Id，按商品名前缀回退匹配（仅唯一名称）
+    name_counts = Counter((p.product_name or '').split(' ')[0].strip() for p in products)
+    by_name = {(p.product_name or '').split(' ')[0].strip(): p for p in products}
+    by_name = {k: v for k, v in by_name.items() if k and name_counts[k] == 1}
     mall_levels = _mall_level_maps()
 
     cat_acc = defaultdict(dict)
@@ -4247,6 +4251,8 @@ def _build_product_analytics(request):
         if goods_id in ambiguous:
             key = f"{goods_id}|{d['sku_id'] or d['sku'] or ''}"
         product = by_key.get(key)
+        if product is None and not goods_id:
+            product = by_name.get((d['goods_name'] or '').strip())
         cost, order_paid = cost_map.get(d['order_id'], (0.0, 0.0))
         paid = float(d['paid_amount'] or 0)
         allocated = (cost * paid / order_paid) if order_paid > 0 else 0.0
