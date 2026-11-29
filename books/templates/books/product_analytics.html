@@ -1,0 +1,116 @@
+{% extends 'books/base.html' %}
+{% load money sortable %}
+{% block title %}商品分类分析 - 店铺往来账{% endblock %}
+{% block content %}
+<h5 class="mb-3">商品分类统计分析</h5>
+{% if messages %}{% for m in messages %}<div class="alert alert-{{ m.tags|default:'info' }}">{{ m }}</div>{% endfor %}{% endif %}
+
+<ul class="nav nav-pills mb-3">
+  <li class="nav-item"><a class="nav-link {% if view == 'category' %}active{% endif %}" href="?view=category{% if tab_qs %}&{{ tab_qs }}{% endif %}">分类销售汇总</a></li>
+  <li class="nav-item"><a class="nav-link {% if view == 'product' %}active{% endif %}" href="?view=product{% if tab_qs %}&{{ tab_qs }}{% endif %}">商品清单与状态</a></li>
+  <li class="nav-item"><a class="nav-link {% if view == 'match' %}active{% endif %}" href="?view=match{% if tab_qs %}&{{ tab_qs }}{% endif %}">订单商品匹配</a></li>
+  <li class="nav-item"><a class="nav-link {% if view == 'region' %}active{% endif %}" href="?view=region{% if tab_qs %}&{{ tab_qs }}{% endif %}">区域/店铺/品牌</a></li>
+</ul>
+
+<div class="card shadow-sm mb-3"><div class="card-body">
+  <form method="get" class="row g-2 align-items-end">
+    <input type="hidden" name="view" value="{{ view }}">
+    <div class="col-auto"><label class="form-label small">起始日期</label><input type="date" name="date_from" class="form-control form-control-sm" value="{{ filters.date_from }}"></div>
+    <div class="col-auto"><label class="form-label small">截止日期</label><input type="date" name="date_to" class="form-control form-control-sm" value="{{ filters.date_to }}"></div>
+    <div class="col-auto"><label class="form-label small">店铺</label><input name="shop" class="form-control form-control-sm" value="{{ filters.shop }}" placeholder="订单店铺"></div>
+    <div class="col-auto"><label class="form-label small">区域</label><input name="region" class="form-control form-control-sm" value="{{ filters.region }}" placeholder="区域"></div>
+    {% if view == 'category' %}
+    <div class="col-auto"><label class="form-label small">层级</label>
+      <select name="level" class="form-select form-select-sm">
+        <option value="big" {% if level == 'big' %}selected{% endif %}>商品大类</option>
+        <option value="1" {% if level == '1' %}selected{% endif %}>一级类目</option>
+        <option value="2" {% if level == '2' %}selected{% endif %}>二级类目</option>
+        <option value="3" {% if level == '3' %}selected{% endif %}>三级类目</option>
+      </select></div>
+    {% endif %}
+    {% if view == 'product' %}
+    <div class="col-auto"><label class="form-label small">状态</label>
+      <select name="status" class="form-select form-select-sm">
+        <option value="">全部</option>
+        {% for s in statuses %}<option value="{{ s }}" {% if request.GET.status == s %}selected{% endif %}>{{ s }}</option>{% endfor %}
+      </select></div>
+    <div class="col-auto"><label class="form-label small">关键字</label><input name="q" class="form-control form-control-sm" value="{{ request.GET.q }}" placeholder="商品Id/SKU/名称"></div>
+    {% endif %}
+    {% if view == 'region' %}
+    <div class="col-auto"><label class="form-label small">维度</label>
+      <select name="group_by" class="form-select form-select-sm">
+        <option value="shop" {% if group_by == 'shop' %}selected{% endif %}>按店铺</option>
+        <option value="brand" {% if group_by == 'brand' %}selected{% endif %}>按品牌</option>
+        <option value="region_tree" {% if group_by == 'region_tree' %}selected{% endif %}>按区域类目</option>
+      </select></div>
+    {% endif %}
+    <div class="col-auto"><button class="btn btn-primary btn-sm">筛选</button>
+      <a class="btn btn-outline-secondary btn-sm" href="{% url 'product_analytics_export' %}?{{ querystring }}">导出 Excel</a></div>
+  </form>
+</div></div>
+
+{% if view == 'match' %}
+<div class="alert alert-light py-2 mb-2">
+  匹配明细 <strong>{{ extra.matched }}</strong> 条 ｜ 未匹配 <strong>{{ extra.unmatched }}</strong> 条
+  ｜ 匹配率 <strong>{{ totals.ratio|floatformat:"2" }}%</strong>
+  {% if extra.unmatched_rows|length >= 20000 %}<span class="text-muted">（未匹配清单最多展示 20000 条）</span>{% endif %}
+</div>
+{% endif %}
+
+<div class="table-responsive">
+  <table class="table table-sm table-striped table-bordered align-middle">
+  {% if view == 'category' %}
+    <thead class="table-light"><tr>
+      <th>{% sort_link sort "name" "类目" %}</th><th class="text-end">{% sort_link sort "goods" "商品数" "desc" %}</th>
+      <th class="text-end">{% sort_link sort "qty" "数量" "desc" %}</th><th class="text-end">{% sort_link sort "paid" "实付额" "desc" %}</th>
+      <th class="text-end">{% sort_link sort "refund" "退款" "desc" %}</th><th class="text-end">{% sort_link sort "cost" "成本(估算)" "desc" %}</th>
+      <th class="text-end">{% sort_link sort "profit" "毛利" "desc" %}</th><th class="text-end">{% sort_link sort "margin" "毛利率" "desc" %}</th>
+      <th class="text-end">{% sort_link sort "ratio" "占比" "desc" %}</th></tr></thead>
+    <tbody>{% for r in rows %}<tr>
+      <td>{{ r.name }}</td><td class="text-end">{{ r.goods }}</td><td class="text-end">{{ r.qty|floatformat:"2" }}</td>
+      <td class="text-end">{{ r.paid|cny }}</td><td class="text-end">{{ r.refund|cny }}</td><td class="text-end">{{ r.cost|cny }}</td>
+      <td class="text-end">{{ r.profit|cny }}</td><td class="text-end">{{ r.margin|floatformat:"2" }}%</td><td class="text-end">{{ r.ratio|floatformat:"2" }}%</td>
+    </tr>{% empty %}<tr><td colspan="9" class="text-center text-muted py-4">暂无数据。</td></tr>{% endfor %}
+    {% if rows %}<tr class="table-info fw-semibold"><td>合计</td><td></td><td class="text-end">{{ totals.qty|floatformat:"2" }}</td><td class="text-end">{{ totals.paid|cny }}</td><td class="text-end">{{ totals.refund|cny }}</td><td class="text-end">{{ totals.cost|cny }}</td><td class="text-end">{{ totals.profit|cny }}</td><td class="text-end">{{ totals.margin|floatformat:"2" }}%</td><td class="text-end">100%</td></tr>{% endif %}
+    </tbody>
+  {% elif view == 'product' %}
+    <thead class="table-light"><tr>
+      <th>{% sort_link sort "goods_id" "商品Id" %}</th><th>SKU</th><th>{% sort_link sort "product_name" "商品名" %}</th>
+      <th>{% sort_link sort "big_category" "大类" %}</th><th>分类</th><th>品牌Id</th><th>{% sort_link sort "shop" "店铺" %}</th>
+      <th>{% sort_link sort "status" "状态" %}</th><th class="text-end">订单数</th><th class="text-end">{% sort_link sort "qty" "数量" "desc" %}</th>
+      <th class="text-end">{% sort_link sort "paid" "实付额" "desc" %}</th><th class="text-end">{% sort_link sort "refund" "退款" "desc" %}</th>
+      <th class="text-end">{% sort_link sort "profit" "毛利" "desc" %}</th><th class="text-end">毛利率</th></tr></thead>
+    <tbody>{% for r in rows %}<tr>
+      <td>{{ r.goods_id }}</td><td>{{ r.sku|default:'-' }}</td><td title="{{ r.product_name }}">{{ r.product_name|truncatechars:40 }}</td>
+      <td>{{ r.big_category|default:'-' }}</td><td>{{ r.category|default:'-' }}</td><td>{{ r.brand_id|default:'-' }}</td><td>{{ r.shop_name|default:'-' }}</td>
+      <td>{{ r.status }}</td><td class="text-end">{{ r.orders }}</td><td class="text-end">{{ r.qty|floatformat:"2" }}</td>
+      <td class="text-end">{{ r.paid|cny }}</td><td class="text-end">{{ r.refund|cny }}</td><td class="text-end">{{ r.profit|cny }}</td><td class="text-end">{{ r.margin|floatformat:"2" }}%</td>
+    </tr>{% empty %}<tr><td colspan="14" class="text-center text-muted py-4">暂无数据。</td></tr>{% endfor %}</tbody>
+  {% elif view == 'match' %}
+    <thead class="table-light"><tr><th>订单id</th><th>{% sort_link sort "shop" "店铺" %}</th><th>{% sort_link sort "goods_id" "商品Id" %}</th><th>SKU</th><th>{% sort_link sort "goods_name" "商品名" %}</th><th class="text-end">{% sort_link sort "qty" "数量" "desc" %}</th><th class="text-end">{% sort_link sort "paid" "实付额" "desc" %}</th></tr></thead>
+    <tbody>{% for r in rows %}<tr><td>{{ r.order_id }}</td><td>{{ r.shop_name|default:'-' }}</td><td>{{ r.goods_id|default:'-' }}</td><td>{{ r.sku|default:'-' }}</td><td>{{ r.goods_name|default:'-' }}</td><td class="text-end">{{ r.qty|floatformat:"2" }}</td><td class="text-end">{{ r.paid|cny }}</td></tr>
+    {% empty %}<tr><td colspan="7" class="text-center text-muted py-4">没有未匹配的商品明细。</td></tr>{% endfor %}</tbody>
+  {% else %}
+    <thead class="table-light"><tr><th>{% sort_link sort "name" "维度" %}</th><th class="text-end">{% sort_link sort "orders" "订单数" "desc" %}</th><th class="text-end">商品数</th><th class="text-end">{% sort_link sort "qty" "数量" "desc" %}</th><th class="text-end">{% sort_link sort "paid" "实付额" "desc" %}</th><th class="text-end">{% sort_link sort "refund" "退款" "desc" %}</th><th class="text-end">{% sort_link sort "profit" "毛利" "desc" %}</th><th class="text-end">毛利率</th><th class="text-end">占比</th></tr></thead>
+    <tbody>{% for r in rows %}<tr><td>{{ r.name }}</td><td class="text-end">{{ r.orders }}</td><td class="text-end">{{ r.goods }}</td><td class="text-end">{{ r.qty|floatformat:"2" }}</td><td class="text-end">{{ r.paid|cny }}</td><td class="text-end">{{ r.refund|cny }}</td><td class="text-end">{{ r.profit|cny }}</td><td class="text-end">{{ r.margin|floatformat:"2" }}%</td><td class="text-end">{{ r.ratio|floatformat:"2" }}%</td></tr>
+    {% empty %}<tr><td colspan="9" class="text-center text-muted py-4">暂无数据。</td></tr>{% endfor %}
+    {% if rows %}<tr class="table-info fw-semibold"><td>合计</td><td></td><td></td><td class="text-end">{{ totals.qty|floatformat:"2" }}</td><td class="text-end">{{ totals.paid|cny }}</td><td class="text-end">{{ totals.refund|cny }}</td><td class="text-end">{{ totals.profit|cny }}</td><td></td><td class="text-end">100%</td></tr>{% endif %}</tbody>
+  {% endif %}
+  </table>
+</div>
+{% include "books/_pagination.html" with page_qs=querystring %}
+
+<div class="text-muted small mt-2">
+  成本为按订单成本×明细实付占比分摊的估算值；无明细行的历史订单不纳入统计。
+  {% if extra.ambiguous_goods %}存在 {{ extra.ambiguous_goods }} 个商品Id对应多个规格，按商品Id+SKU匹配。{% endif %}
+</div>
+
+{% if is_admin %}
+<div class="card shadow-sm mt-3"><div class="card-body small text-muted">
+  <div class="fw-semibold mb-1">管理员导入（命令行）</div>
+  python3 manage.py import_mall_categories --file 商城分类管理.xlsx<br>
+  python3 manage.py import_region_categories --file 区域类目管理.xlsx<br>
+  python3 manage.py import_shop_products --file 店铺商品管理.xlsx
+</div></div>
+{% endif %}
+{% endblock %}

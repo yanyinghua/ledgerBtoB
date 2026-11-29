@@ -1370,3 +1370,113 @@ class ShopStatement(models.Model):
 
     def __str__(self):
         return f'{self.letter_no} {self.shop_name} {self.period_from}~{self.period_to}'
+
+
+# ===========================================================================
+# 电商商品与分类档案（店铺商品管理 / 商城分类管理 / 区域类目管理）
+# ===========================================================================
+class _CategoryBase(models.Model):
+    """分类树基类：层级 + 父类目Id，导入后物化 path 与一级大类。"""
+    category_id = models.CharField('类目ID', max_length=100, unique=True, db_index=True)
+    parent = models.ForeignKey('self', null=True, blank=True, on_delete=models.SET_NULL,
+                               related_name='children', verbose_name='父类目')
+    parent_id_raw = models.CharField('父类目ID(原始)', max_length=100, blank=True)
+    level = models.PositiveSmallIntegerField('层级', default=1, db_index=True)
+    name = models.CharField('类目名', max_length=200, db_index=True)
+    code = models.CharField('编码', max_length=100, blank=True)
+    path = models.CharField('类目路径', max_length=500, blank=True, db_index=True)
+    root_name = models.CharField('一级大类', max_length=200, blank=True, db_index=True)
+    sort_order = models.IntegerField('显示顺序', default=0)
+    app_visible = models.BooleanField('APP可见', default=True)
+    image = models.CharField('图片', max_length=500, blank=True)
+    remark = models.TextField('备注', blank=True)
+    is_active = models.BooleanField('启用', default=True)
+    created_at = models.DateTimeField('创建时间', auto_now_add=True)
+    updated_at = models.DateTimeField('更新时间', auto_now=True)
+
+    class Meta:
+        abstract = True
+        ordering = ['level', 'name']
+
+    def __str__(self):
+        return f'{self.name}（{self.level}级）'
+
+
+class MallCategory(_CategoryBase):
+    """商城分类（全局树，店铺=0）。"""
+    shop = models.CharField('店铺', max_length=100, blank=True)
+
+    class Meta(_CategoryBase.Meta):
+        verbose_name = '商城分类'
+        verbose_name_plural = '商城分类'
+        indexes = [
+            models.Index(fields=['level', 'name'], name='mallcat_level_name_idx'),
+            models.Index(fields=['root_name', 'level'], name='mallcat_root_level_idx'),
+        ]
+
+
+class RegionCategory(_CategoryBase):
+    """区域类目（区域维度树）。"""
+    region = models.CharField('区域', max_length=100, blank=True, db_index=True)
+
+    class Meta(_CategoryBase.Meta):
+        verbose_name = '区域类目'
+        verbose_name_plural = '区域类目'
+        indexes = [
+            models.Index(fields=['level', 'name'], name='regcat_level_name_idx'),
+            models.Index(fields=['region', 'level'], name='regcat_region_level_idx'),
+        ]
+
+
+class ShopProduct(models.Model):
+    """店铺商品档案：一商品一规格一行，分类/品牌/状态用于电商分析。"""
+    goods_id = models.CharField('商品Id', max_length=100, blank=True, db_index=True)
+    sku_id = models.CharField('规格Id', max_length=100, blank=True)
+    sku = models.CharField('SKU编码', max_length=100, blank=True, db_index=True)
+    spec_code = models.CharField('规格编码', max_length=100, blank=True)
+    barcode = models.CharField('商品条码', max_length=100, blank=True, db_index=True)
+    match_key = models.CharField('匹配键', max_length=120, unique=True, db_index=True)
+    shop_name = models.CharField('所属店铺', max_length=200, blank=True, db_index=True)
+    category_path = models.CharField('分类名路径', max_length=500, blank=True)
+    mall_category = models.ForeignKey(MallCategory, null=True, blank=True,
+                                      on_delete=models.SET_NULL, related_name='products',
+                                      verbose_name='商城分类')
+    big_category = models.CharField('商品大类', max_length=200, blank=True, db_index=True)
+    region_category = models.ForeignKey(RegionCategory, null=True, blank=True,
+                                        on_delete=models.SET_NULL, related_name='products',
+                                        verbose_name='区域类目')
+    brand_id = models.CharField('品牌Id', max_length=100, blank=True, db_index=True)
+    account_brand_id = models.CharField('核算品牌Id', max_length=100, blank=True)
+    product_name = models.CharField('商品', max_length=255, blank=True)
+    subtitle = models.CharField('商品副标题', max_length=255, blank=True)
+    spec = models.CharField('规格', max_length=255, blank=True)
+    attribute = models.CharField('属性', max_length=255, blank=True)
+    image_urls = models.TextField('主图与详情图', blank=True)
+    shelf_days = models.IntegerField('保质天数', null=True, blank=True)
+    region_id = models.CharField('区域Id', max_length=100, blank=True, db_index=True)
+    responsible = models.CharField('责任人', max_length=100, blank=True)
+    creator_id = models.CharField('创建人Id', max_length=100, blank=True)
+    source_time = models.CharField('创建时间(原始)', max_length=100, blank=True)
+    status = models.CharField('商品状态', max_length=20,
+                              choices=[('正常', '正常'), ('停采', '停采'), ('淘汰', '淘汰')],
+                              default='正常', db_index=True)
+    is_active = models.BooleanField('启用', default=True)
+    remark = models.TextField('备注', blank=True)
+    created_at = models.DateTimeField('创建时间', auto_now_add=True)
+    updated_at = models.DateTimeField('更新时间', auto_now=True)
+
+    class Meta:
+        verbose_name = '店铺商品'
+        verbose_name_plural = '店铺商品'
+        ordering = ['goods_id', 'sku_id']
+        constraints = [
+            models.UniqueConstraint(fields=['goods_id', 'sku_id'],
+                                    name='uniq_shopproduct_goods_sku'),
+        ]
+        indexes = [
+            models.Index(fields=['status', 'big_category'], name='shopprod_status_bigcat_idx'),
+            models.Index(fields=['shop_name', 'goods_id'], name='shopprod_shop_goods_idx'),
+        ]
+
+    def __str__(self):
+        return f'{self.product_name or self.goods_id} [{self.shop_name}]'

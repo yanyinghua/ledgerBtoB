@@ -34,6 +34,7 @@ from books.views import (
     ShopRegistryUpdateView, ShopRegistryDeleteView, shop_invoice_list,
     shop_collection, shop_reminder_add, shop_aging, shop_credit_term_update,
     shop_statements, shop_statement_detail, shop_statement_issue, shop_statement_export,
+    product_analytics, product_analytics_export,
 )
 
 urlpatterns = [
@@ -143,5 +144,7 @@ urlpatterns = [
     path('shop/statements/<int:pk>/', shop_statement_detail, name='shop_statement_detail'),
     path('shop/statements/<int:pk>/issue/', shop_statement_issue, name='shop_statement_issue'),
     path('shop/statements/<int:pk>/export/', shop_statement_export, name='shop_statement_export'),
+    path('analytics/products/', product_analytics, name='product_analytics'),
+    path('analytics/products/export/', product_analytics_export, name='product_analytics_export'),
     path('r/<str:key>/', placeholder_view, name='placeholder'),
 ]

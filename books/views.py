@@ -1,6 +1,6 @@
 """往来账管理系统 —— 视图。"""
 import secrets as _secrets
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from django.conf import settings
@@ -31,7 +31,7 @@ from books.models import (
     Order, OrderPayment, OrderDetail, AccountNameMapping, AccountNameAlias,
     InvitedPhone, SmsCode, MATCH_STATUS_CHOICES,
     CustomerEntity, CustomerAlias, Owner, OwnerAccountMap, PaymentReceipt,
-    ShopBusinessRegistry, CollectionReminder, ShopStatement,
+    ShopBusinessRegistry, CollectionReminder, ShopStatement, MallCategory, ShopProduct,
     PAY_METHOD_CHOICES, CHANNEL_TYPE_CHOICES, CUSTOMER_ALIAS_TYPE_CHOICES,
 )
 from books.sms import send_sms
@@ -4102,3 +4102,327 @@ def shop_statement_export(request, pk):
         content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     resp['Content-Disposition'] = f'attachment; filename="{st.letter_no}.xlsx"'
     return resp
+
+
+# ===========================================================================
+# 商品分类统计分析 / 电商分析
+# ===========================================================================
+PRODUCT_ANALYTICS_VIEWS = ('category', 'product', 'match', 'region')
+
+PRODUCT_ANALYTICS_SORT = {
+    'category': {
+        'name': ('name', sorting.ASC), 'goods': ('goods', sorting.DESC),
+        'qty': ('qty', sorting.DESC), 'paid': ('paid', sorting.DESC),
+        'refund': ('refund', sorting.DESC), 'cost': ('cost', sorting.DESC),
+        'profit': ('profit', sorting.DESC), 'margin': ('margin', sorting.DESC),
+        'ratio': ('ratio', sorting.DESC),
+    },
+    'product': {
+        'goods_id': ('goods_id', sorting.ASC), 'product_name': ('product_name', sorting.ASC),
+        'big_category': ('big_category', sorting.ASC), 'status': ('status', sorting.ASC),
+        'shop': ('shop_name', sorting.ASC), 'qty': ('qty', sorting.DESC),
+        'paid': ('paid', sorting.DESC), 'refund': ('refund', sorting.DESC),
+        'profit': ('profit', sorting.DESC),
+    },
+    'match': {
+        'shop': ('shop_name', sorting.ASC), 'goods_id': ('goods_id', sorting.ASC),
+        'goods_name': ('goods_name', sorting.ASC), 'qty': ('qty', sorting.DESC),
+        'paid': ('paid', sorting.DESC),
+    },
+    'region': {
+        'name': ('name', sorting.ASC), 'orders': ('orders', sorting.DESC),
+        'qty': ('qty', sorting.DESC), 'paid': ('paid', sorting.DESC),
+        'refund': ('refund', sorting.DESC), 'profit': ('profit', sorting.DESC),
+    },
+}
+
+
+def _product_filters(request):
+    return {
+        'date_from': (request.GET.get('date_from') or '').strip(),
+        'date_to': (request.GET.get('date_to') or '').strip(),
+        'shop': (request.GET.get('shop') or '').strip(),
+        'region': (request.GET.get('region') or '').strip(),
+    }
+
+
+def _product_orders(request, filters):
+    qs = visible_order_queryset(request.user, Order.objects.all())
+    if filters['date_from']:
+        qs = qs.filter(order_date__gte=filters['date_from'])
+    if filters['date_to']:
+        qs = qs.filter(order_date__lte=filters['date_to'])
+    if filters['shop']:
+        qs = qs.filter(shop_name__icontains=filters['shop'])
+    if filters['region']:
+        qs = qs.filter(region__icontains=filters['region'])
+    return qs
+
+
+def _mall_level_maps():
+    """{分类pk: {1:一级名, 2:二级名, 3:三级名}}，用于按层级汇总。"""
+    result = {}
+    for cat in MallCategory.objects.select_related('parent', 'parent__parent'):
+        chain = []
+        cur = cat
+        guard = 0
+        while cur and guard < 10:
+            chain.append(cur)
+            cur = cur.parent
+            guard += 1
+        chain.reverse()
+        result[cat.pk] = {i + 1: c.name for i, c in enumerate(chain)}
+    return result
+
+
+def _acc_add(acc, key, product, d, cost):
+    a = acc.setdefault(key, {
+        'name': key, 'goods': set(), 'orders': set(), 'detail_cnt': 0,
+        'qty': 0.0, 'paid': 0.0, 'refund': 0.0, 'cost': 0.0,
+    })
+    a['detail_cnt'] += 1
+    a['goods'].add((product.goods_id if product else '') or d['goods_id'] or '')
+    a['orders'].add(d['order_id'])
+    a['qty'] += float(d['qty'] or 0)
+    a['paid'] += float(d['paid_amount'] or 0)
+    a['refund'] += float(d['refund_amount'] or 0)
+    a['cost'] += cost
+
+
+def _acc_rows(acc):
+    rows = []
+    for a in acc.values():
+        profit = a['paid'] - a['refund'] - a['cost']
+        rows.append({
+            'name': a['name'], 'goods': len([g for g in a['goods'] if g]),
+            'orders': len(a['orders']), 'detail_cnt': a['detail_cnt'],
+            'qty': a['qty'], 'paid': a['paid'], 'refund': a['refund'],
+            'cost': a['cost'], 'profit': profit,
+            'margin': (profit / a['paid'] * 100) if a['paid'] > 0 else 0,
+            'ratio': 0.0,
+        })
+    total = sum(r['paid'] for r in rows)
+    for r in rows:
+        r['ratio'] = (r['paid'] / total * 100) if total > 0 else 0
+    rows.sort(key=lambda r: -r['paid'])
+    return rows
+
+
+def _build_product_analytics(request):
+    view = (request.GET.get('view') or 'category').strip()
+    if view not in PRODUCT_ANALYTICS_VIEWS:
+        view = 'category'
+    level = (request.GET.get('level') or 'big').strip()
+    if level not in ('big', '1', '2', '3'):
+        level = 'big'
+    group_by = (request.GET.get('group_by') or 'shop').strip()
+    if group_by not in ('shop', 'brand', 'region_tree'):
+        group_by = 'shop'
+
+    filters = _product_filters(request)
+    orders_qs = _product_orders(request, filters)
+    shop_map = {x['id']: (x['shop_name'] or '') for x in orders_qs.values('id', 'shop_name')}
+    cost_map = {x['id']: (float(x['cost_amount'] or 0), float(x['paid_amount'] or 0))
+                for x in orders_qs.values('id', 'cost_amount', 'paid_amount')}
+
+    products = list(ShopProduct.objects.select_related('mall_category', 'region_category'))
+    by_key = {p.match_key: p for p in products}
+    goods_counts = Counter(p.goods_id for p in products)
+    ambiguous = {g for g, c in goods_counts.items() if c > 1}
+    mall_levels = _mall_level_maps()
+
+    cat_acc = defaultdict(dict)
+    prod_acc = defaultdict(dict)
+    region_acc = defaultdict(dict)
+    unmatched = []
+    matched = 0
+    unmatched_cnt = 0
+
+    details = OrderDetail.objects.filter(order_id__in=orders_qs.values('id')).values(
+        'order_id', 'goods_id', 'sku_id', 'sku', 'goods_name',
+        'qty', 'paid_amount', 'refund_amount')
+    for d in details.iterator(chunk_size=2000):
+        goods_id = d['goods_id'] or ''
+        key = goods_id
+        if goods_id in ambiguous:
+            key = f"{goods_id}|{d['sku_id'] or d['sku'] or ''}"
+        product = by_key.get(key)
+        cost, order_paid = cost_map.get(d['order_id'], (0.0, 0.0))
+        paid = float(d['paid_amount'] or 0)
+        allocated = (cost * paid / order_paid) if order_paid > 0 else 0.0
+
+        if product:
+            matched += 1
+        else:
+            unmatched_cnt += 1
+            if len(unmatched) < 20000:
+                unmatched.append({
+                    'order_id': d['order_id'], 'shop_name': shop_map.get(d['order_id'], ''),
+                    'goods_id': goods_id, 'sku': d['sku'] or '', 'goods_name': d['goods_name'] or '',
+                    'qty': float(d['qty'] or 0), 'paid': paid,
+                })
+
+        if view == 'category':
+            if not product:
+                cat_key = '未分类'
+            elif level == 'big':
+                cat_key = product.big_category or '未分类'
+            else:
+                lv = mall_levels.get(product.mall_category_id) if product.mall_category_id else None
+                cat_key = (lv or {}).get(int(level)) or '未分类'
+            _acc_add(cat_acc, cat_key, product, d, allocated)
+        elif view == 'product' and product:
+            _acc_add(prod_acc, product.pk, product, d, allocated)
+        elif view == 'region':
+            if group_by == 'shop':
+                key = shop_map.get(d['order_id']) or '未分类'
+            elif group_by == 'brand':
+                key = (product.brand_id if product else '') or '未分类'
+            else:
+                key = (product.region_category.root_name if product and product.region_category_id else '') or '未分类'
+            _acc_add(region_acc, key, product, d, allocated)
+
+    extra = {'level': level, 'group_by': group_by, 'matched': matched,
+             'unmatched': unmatched_cnt, 'unmatched_rows': unmatched,
+             'ambiguous_goods': len(ambiguous)}
+    if view == 'category':
+        rows = _acc_rows(cat_acc)
+        totals = {'paid': sum(r['paid'] for r in rows), 'qty': sum(r['qty'] for r in rows),
+                  'refund': sum(r['refund'] for r in rows), 'cost': sum(r['cost'] for r in rows),
+                  'profit': sum(r['profit'] for r in rows)}
+        totals['margin'] = (totals['profit'] / totals['paid'] * 100) if totals['paid'] > 0 else 0
+        return view, rows, totals, extra, filters
+
+    if view == 'product':
+        q = (request.GET.get('q') or '').strip()
+        status = (request.GET.get('status') or '').strip()
+        prod_qs = ShopProduct.objects.select_related('mall_category', 'region_category')
+        if status:
+            prod_qs = prod_qs.filter(status=status)
+        if q:
+            prod_qs = prod_qs.filter(Q(goods_id__icontains=q) | Q(sku__icontains=q) |
+                                     Q(product_name__icontains=q) | Q(barcode__icontains=q))
+        rows = []
+        for p in prod_qs:
+            a = prod_acc.get(p.pk)
+            sales = _acc_rows({p.pk: a})[0] if a else {
+                'qty': 0.0, 'paid': 0.0, 'refund': 0.0, 'cost': 0.0, 'profit': 0.0,
+                'margin': 0.0, 'orders': 0, 'detail_cnt': 0, 'ratio': 0.0,
+            }
+            rows.append({
+                'goods_id': p.goods_id, 'sku': p.sku, 'product_name': p.product_name,
+                'big_category': p.big_category, 'category': p.mall_category.name if p.mall_category_id else '',
+                'brand_id': p.brand_id, 'shop_name': p.shop_name, 'status': p.status,
+                'qty': sales['qty'], 'paid': sales['paid'], 'refund': sales['refund'],
+                'profit': sales['profit'], 'margin': sales['margin'], 'orders': sales['orders'],
+            })
+        totals = {k: sum(r[k] for r in rows) for k in ('qty', 'paid', 'refund', 'profit')}
+        totals['margin'] = (totals['profit'] / totals['paid'] * 100) if totals['paid'] > 0 else 0
+        return view, rows, totals, extra, filters
+
+    if view == 'match':
+        rows = sorted(unmatched, key=lambda r: -r['paid'])
+        total_rows = matched + unmatched_cnt
+        totals = {'matched': matched, 'unmatched': unmatched_cnt,
+                  'ratio': (matched / total_rows * 100) if total_rows else 0,
+                  'paid': sum(r['paid'] for r in rows)}
+        return view, rows, totals, extra, filters
+
+    rows = _acc_rows(region_acc)
+    totals = {'paid': sum(r['paid'] for r in rows), 'qty': sum(r['qty'] for r in rows),
+              'refund': sum(r['refund'] for r in rows), 'profit': sum(r['profit'] for r in rows)}
+    return view, rows, totals, extra, filters
+
+
+@login_required
+def product_analytics(request):
+    """商品分类统计分析 / 电商分析：分类、商品、匹配、区域四个标签。"""
+    role = get_user_role(request.user)
+    if role not in (ROLE_ADMIN, ROLE_EXECUTIVE, ROLE_DEPARTMENT, ROLE_QUERY):
+        messages.error(request, '无权限访问商品分析。')
+        return redirect('home')
+    view, rows, totals, extra, filters = _build_product_analytics(request)
+    sort_fields = PRODUCT_ANALYTICS_SORT[view]
+    rows, sort = sorting.sort_rows(rows, request.GET, fields=sort_fields,
+                                   param='%s_sort' % view, default_key='paid',
+                                   default_dir=sorting.DESC)
+    per_page_choices = [20, 50, 100, 200]
+    try:
+        per_page = int(request.GET.get('per_page', 50))
+    except (TypeError, ValueError):
+        per_page = 50
+    if per_page not in per_page_choices:
+        per_page = 50
+    page_obj = Paginator(rows, per_page).get_page(request.GET.get('page'))
+    qd = request.GET.copy(); qd.pop('page', None)
+    tab_qd = request.GET.copy()
+    for key in ('page', 'view'):
+        tab_qd.pop(key, None)
+    base = _product_orders(request, filters)
+    return render(request, 'books/product_analytics.html', {
+        'view': view, 'rows': page_obj, 'page_obj': page_obj, 'totals': totals, 'extra': extra,
+        'filters': filters, 'sort': sort, 'per_page': per_page,
+        'per_page_choices': per_page_choices, 'querystring': qd.urlencode(),
+        'tab_qs': tab_qd.urlencode(),
+        'level': extra['level'], 'group_by': extra['group_by'],
+        'statuses': ['正常', '停采', '淘汰'],
+        'regions': sorted({r for r in base.values_list('region', flat=True) if r}),
+        'shops': sorted({s for s in base.values_list('shop_name', flat=True) if s}),
+        'role': role,
+    })
+
+
+@login_required
+def product_analytics_export(request):
+    """按当前标签/筛选导出 Excel。"""
+    role = get_user_role(request.user)
+    if role not in (ROLE_ADMIN, ROLE_EXECUTIVE, ROLE_DEPARTMENT, ROLE_QUERY):
+        messages.error(request, '无权限导出商品分析。')
+        return redirect('home')
+    view, rows, totals, extra, filters = _build_product_analytics(request)
+    rows, _ = sorting.sort_rows(rows, request.GET, fields=PRODUCT_ANALYTICS_SORT[view],
+                                param='%s_sort' % view, default_key='paid', default_dir=sorting.DESC)
+    import openpyxl
+    from io import BytesIO
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = '商品分析'
+    if view == 'category':
+        headers = ['类目', '商品数', '数量', '实付额', '退款', '成本(估算)', '毛利', '毛利率%', '占比%']
+        ws.append(headers)
+        for r in rows:
+            ws.append([r['name'], r['goods'], r['qty'], r['paid'], r['refund'], r['cost'],
+                       r['profit'], round(r['margin'], 2), round(r['ratio'], 2)])
+        ws.append(['合计', '', totals['qty'], totals['paid'], totals['refund'], totals['cost'],
+                   totals['profit'], round(totals['margin'], 2), 100])
+    elif view == 'product':
+        headers = ['商品Id', 'SKU', '商品名', '大类', '分类', '品牌Id', '店铺', '状态',
+                   '订单数', '数量', '实付额', '退款', '毛利', '毛利率%']
+        ws.append(headers)
+        for r in rows:
+            ws.append([r['goods_id'], r['sku'], r['product_name'], r['big_category'], r['category'],
+                       r['brand_id'], r['shop_name'], r['status'], r['orders'], r['qty'], r['paid'],
+                       r['refund'], r['profit'], round(r['margin'], 2)])
+        ws.append(['合计', '', '', '', '', '', '', '', '', totals['qty'], totals['paid'],
+                   totals['refund'], totals['profit'], round(totals['margin'], 2)])
+    elif view == 'match':
+        headers = ['订单id', '店铺', '商品Id', 'SKU', '商品名', '数量', '实付额']
+        ws.append(headers)
+        for r in rows:
+            ws.append([r['order_id'], r['shop_name'], r['goods_id'], r['sku'],
+                       r['goods_name'], r['qty'], r['paid']])
+    else:
+        headers = ['维度', '订单数', '商品数', '数量', '实付额', '退款', '毛利', '毛利率%', '占比%']
+        ws.append(headers)
+        for r in rows:
+            ws.append([r['name'], r['orders'], r['goods'], r['qty'], r['paid'], r['refund'],
+                       r['profit'], round(r['margin'], 2), round(r['ratio'], 2)])
+        ws.append(['合计', '', '', totals['qty'], totals['paid'], totals['refund'],
+                   totals['profit'], 0, 100])
+    out = BytesIO()
+    wb.save(out); out.seek(0)
+    resp = HttpResponse(out.getvalue(),
+        content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    resp['Content-Disposition'] = 'attachment; filename="product_analytics_%s.xlsx"' % view
+    return resp
+

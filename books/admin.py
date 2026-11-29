@@ -12,6 +12,7 @@ from books.models import (
     Order, OrderPayment, AccountNameMapping, AccountNameAlias, InvitedPhone, SmsCode,
     CustomerEntity, CustomerAlias, Owner, OwnerAccountMap, PaymentReceipt,
     OrderDetail, ShopBusinessRegistry, CollectionReminder, ShopStatement,
+    MallCategory, RegionCategory, ShopProduct,
 )
 from books.forms import MappingStepForm, LogicRuleForm
 
@@ -492,3 +493,28 @@ class ShopStatementAdmin(admin.ModelAdmin):
     list_display = ('letter_no', 'shop_name', 'period_from', 'period_to', 'amount', 'status')
     search_fields = ('letter_no', 'shop_name')
     raw_id_fields = ('entity',)
+
+
+@admin.register(MallCategory)
+class MallCategoryAdmin(admin.ModelAdmin):
+    list_display = ('category_id', 'name', 'level', 'parent', 'root_name', 'app_visible', 'is_active')
+    search_fields = ('category_id', 'name', 'code', 'root_name')
+    list_filter = ('level', 'is_active', 'app_visible')
+    raw_id_fields = ('parent',)
+
+
+@admin.register(RegionCategory)
+class RegionCategoryAdmin(admin.ModelAdmin):
+    list_display = ('category_id', 'name', 'level', 'parent', 'root_name', 'region', 'is_active')
+    search_fields = ('category_id', 'name', 'code', 'region')
+    list_filter = ('level', 'is_active')
+    raw_id_fields = ('parent',)
+
+
+@admin.register(ShopProduct)
+class ShopProductAdmin(admin.ModelAdmin):
+    list_display = ('goods_id', 'sku', 'product_name', 'shop_name', 'big_category',
+                    'mall_category', 'status', 'is_active')
+    search_fields = ('goods_id', 'sku', 'barcode', 'product_name', 'big_category')
+    list_filter = ('status', 'is_active', 'shop_name', 'big_category')
+    raw_id_fields = ('mall_category', 'region_category')

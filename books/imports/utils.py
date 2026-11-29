@@ -21,6 +21,15 @@ def _isna(v):
         return v is None
 
 
+def excel_sid(value):
+    """openpyxl 读出的长 ID 转字符串：整数 float 先转 int，避免科学计数法丢精度。"""
+    if value is None:
+        return ''
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
 def to_decimal(v):
     if v is None or v == '':
         return Decimal('0')

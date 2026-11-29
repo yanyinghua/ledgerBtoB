@@ -4641,3 +4641,151 @@ class B2bReceiptChannelAccountTest(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertContains(resp, '收款渠道/来源')
         self.assertContains(resp, '富掌柜')
+
+
+class EcommerceImportTest(TestCase):
+    """电商三张 Excel 的导入命令。"""
+
+    def _xlsx(self, rows):
+        import io
+        import os
+        import tempfile
+        import openpyxl
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        for row in rows:
+            ws.append(row)
+        buf = io.BytesIO()
+        wb.save(buf)
+        f = tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False)
+        f.write(buf.getvalue())
+        f.close()
+        self.addCleanup(os.remove, f.name)
+        return f.name
+
+    def test_import_mall_categories_path_and_idempotent(self):
+        from books.models import MallCategory
+        header = ['#', 'id', '层级', '父类目Id', '类目名', '编码', '显示顺序', 'APP可见',
+                  '图片', '备注', '店铺', '创建时间', '编辑时间', '操作']
+        rows = [
+            header,
+            [1, '1', 1, '', '食品', 'SP', 1, '是', '', '', '0', '', '', ''],
+            [2, '2', 2, '1', '零食', 'LS', 2, '是', '', '', '0', '', '', ''],
+            [3, '3', 3, '2', '薯片', 'SP3', 3, '是', '', '', '0', '', '', ''],
+        ]
+        path = self._xlsx(rows)
+        import io
+        call_command('import_mall_categories', '--file', path, stdout=io.StringIO())
+        self.assertEqual(MallCategory.objects.count(), 3)
+        leaf = MallCategory.objects.get(category_id='3')
+        self.assertEqual(leaf.path, '/1/2/3/')
+        self.assertEqual(leaf.root_name, '食品')
+        call_command('import_mall_categories', '--file', path, stdout=io.StringIO())
+        self.assertEqual(MallCategory.objects.count(), 3)
+
+    def test_import_region_categories_dangling_parent(self):
+        from books.models import RegionCategory
+        header = ['#', 'id', '层级', '父类目Id', '类目名', '编码', '显示顺序', 'APP可见',
+                  '图片', '备注', '区域', '创建时间', '编辑时间', '操作']
+        rows = [
+            header,
+            [1, '1', 1, '', '华中', 'HZ', 1, '是', '', '', 'REG1', '', '', ''],
+            [2, '2', 3, '999', '孤儿', 'OR', 2, '是', '', '', 'REG1', '', '', ''],
+        ]
+        path = self._xlsx(rows)
+        import io
+        call_command('import_region_categories', '--file', path, stdout=io.StringIO())
+        self.assertEqual(RegionCategory.objects.count(), 2)
+        orphan = RegionCategory.objects.get(category_id='2')
+        self.assertIsNone(orphan.parent)
+        self.assertEqual(orphan.path, '/2/')
+
+    def test_import_shop_products_category_and_dedup(self):
+        from books.models import MallCategory, ShopProduct
+        leaf = MallCategory.objects.create(
+            category_id='3', level=3, name='薯片', path='/1/2/3/', root_name='食品')
+        header = ['#', 'id', '所属店铺', '分类名', '主图与详情图', '品牌Id', '商品', '商品副标题',
+                  '编码', '规格', '属性', '商品状态', '规格编码', '商品条码', '保质天数',
+                  '商品Id', '规格Id', '备注', '责任人', '创建人Id', '时间', '区域Id', '核算品牌Id']
+        row = [1, 'P1', '送货单', '食品/零食/薯片', '', 'B1', '测试薯片', '', 'SKU1', '1*1',
+               '', '正常', 'SKU1', '6901', 360, 'G1', 'S1', '', '张三', 'U1',
+               '2026-01-01', 'REG1', '']
+        path = self._xlsx([header, row, list(row)])
+        import io
+        call_command('import_shop_products', '--file', path, stdout=io.StringIO())
+        self.assertEqual(ShopProduct.objects.count(), 1)
+        p = ShopProduct.objects.get()
+        self.assertEqual(p.goods_id, 'G1')
+        self.assertEqual(p.match_key, 'G1')
+        self.assertEqual(p.big_category, '食品')
+        self.assertEqual(p.mall_category, leaf)
+        self.assertEqual(p.status, '正常')
+        self.assertTrue(p.is_active)
+
+
+class ProductAnalyticsTest(TestCase):
+    """商品分类分析四个标签。"""
+
+    def setUp(self):
+        from books.models import MallCategory, ShopProduct
+        admin_grp, _ = Group.objects.get_or_create(name='管理员')
+        self.admin = User.objects.create_user('product_analytics_admin', password='pw')
+        self.admin.groups.add(admin_grp)
+        self.admin.profile.account_status = '已授权'
+        self.admin.profile.save()
+        self.client = Client()
+        self.client.force_login(self.admin)
+        self.order = Order.objects.create(
+            source_type='lakala_order', external_order_no='PA-1', shop_name='分析店',
+            region='华中', order_date=datetime.date(2026, 1, 10),
+            total_amount=100, paid_amount=100, cost_amount=50, direction='销售')
+        self.d1 = OrderDetail.objects.create(
+            order=self.order, goods_id='G1', sku='SKU1', goods_name='薯片',
+            qty=2, unit_price=30, subtotal=60, paid_amount=60, refund_amount=0, row_index=0)
+        self.d2 = OrderDetail.objects.create(
+            order=self.order, goods_id='UNK', sku='', goods_name='未知商品',
+            qty=1, unit_price=40, subtotal=40, paid_amount=40, refund_amount=0, row_index=1)
+        leaf = MallCategory.objects.create(
+            category_id='3', level=3, name='薯片', path='/1/2/3/', root_name='食品')
+        ShopProduct.objects.create(
+            goods_id='G1', sku_id='S1', sku='SKU1', match_key='G1', product_name='薯片',
+            big_category='食品', mall_category=leaf, status='正常', is_active=True)
+
+    def test_category_summary_and_unmatched(self):
+        resp = self.client.get('/analytics/products/', {'view': 'category'})
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, '食品')
+        self.assertContains(resp, '未分类')
+        self.assertEqual(resp.context['totals']['paid'], 100.0)
+        self.assertEqual(resp.context['extra']['matched'], 1)
+        self.assertEqual(resp.context['extra']['unmatched'], 1)
+
+    def test_match_ratio_and_product_status_filter(self):
+        resp = self.client.get('/analytics/products/', {'view': 'match'})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context['totals']['matched'], 1)
+        self.assertEqual(resp.context['totals']['unmatched'], 1)
+        self.assertEqual(resp.context['totals']['ratio'], 50.0)
+        resp = self.client.get('/analytics/products/', {'view': 'product', 'status': '停采'})
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotContains(resp, '薯片')
+
+    def test_region_brand_and_export(self):
+        resp = self.client.get('/analytics/products/', {'view': 'region', 'group_by': 'brand'})
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, '未分类')
+        export = self.client.get('/analytics/products/export/', {'view': 'category'})
+        self.assertEqual(export.status_code, 200)
+        import io
+        import openpyxl
+        wb = openpyxl.load_workbook(io.BytesIO(export.content))
+        headers = [c.value for c in wb.active[1]]
+        self.assertIn('类目', headers)
+
+    def test_analytics_requires_view_permission(self):
+        u = User.objects.create_user('analytics_no_perm', password='pw')
+        c = Client()
+        c.force_login(u)
+        resp = c.get('/analytics/products/')
+        self.assertEqual(resp.status_code, 302)
+
