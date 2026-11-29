@@ -3920,11 +3920,18 @@ def shop_collection(request):
         reminders = reminders.filter(salesperson__name__icontains=salesperson)
     page_obj = Paginator(rows, 50).get_page(request.GET.get('page'))
     qd = request.GET.copy(); qd.pop('page', None)
+    # 业务员候选来自实际应收数据（订单原始业务员名），不依赖 SalespersonProfile 档案
+    sp_names = set(SalespersonProfile.objects.filter(is_active=True).values_list('name', flat=True))
+    for r in rows:
+        name = str(r.get('salesperson') or '').strip()
+        if name and name != '-':
+            sp_names.add(name.replace(' 等', '').strip())
     return render(request, 'books/shop_collection.html', {
         'page_obj': page_obj, 'rows': page_obj, 'as_of': as_of,
         'salesperson': salesperson, 'querystring': qd.urlencode(),
         'reminders': reminders[:20], 'role': get_user_role(request.user),
         'salespeople': SalespersonProfile.objects.filter(is_active=True),
+        'salesperson_choices': sorted(sp_names),
     })
 
 

@@ -4055,6 +4055,19 @@ class B2bShopLedgerTest(TestCase):
         self.assertNotContains(resp, 'PAY-OTHER')
         self.assertNotContains(resp, '他人店')
 
+    def test_shop_collection_salesperson_filter_from_order_data(self):
+        """业务员筛选项来自订单实际业务员名，即使没有 SalespersonProfile 档案也能筛选。"""
+        self._order(external_order_no='COL-1', shop_name='催款店甲', salesperson_raw='催款员甲')
+        self._order(external_order_no='COL-2', shop_name='催款店乙', salesperson_raw='催款员乙')
+        resp = self.client.get('/shop/collection/')
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('催款员甲', resp.context['salesperson_choices'])
+        self.assertIn('催款员乙', resp.context['salesperson_choices'])
+        self.assertContains(resp, '催款员甲')
+        resp = self.client.get('/shop/collection/?salesperson=催款员甲')
+        self.assertContains(resp, '催款店甲')
+        self.assertNotContains(resp, '催款店乙')
+
     def test_shop_ledger_debit_credit_and_running_balance(self):
         self._order(external_order_no='B-1', shop_name='余额店', paid_amount=100,
                     order_date=datetime.date(2026, 1, 1))

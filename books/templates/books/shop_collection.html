@@ -9,7 +9,7 @@
   <div class="col-auto">
     <select name="salesperson" class="form-select">
       <option value="">全部业务员</option>
-      {% for s in salespeople %}<option value="{{ s.name }}" {% if salesperson == s.name %}selected{% endif %}>{{ s.name }}</option>{% endfor %}
+      {% for name in salesperson_choices %}<option value="{{ name }}" {% if salesperson == name %}selected{% endif %}>{{ name }}</option>{% endfor %}
     </select>
   </div>
   <div class="col-auto"><button class="btn btn-primary btn-sm">筛选</button></div>
