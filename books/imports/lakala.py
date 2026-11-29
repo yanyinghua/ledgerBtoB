@@ -88,6 +88,11 @@ def _clean_order_no(value):
     return s
 
 
+def _fit(value, limit):
+    """按目标字段长度截断原始导出中的脏长文本，避免 PostgreSQL varchar 溢出。"""
+    return str(value or '').strip()[:limit]
+
+
 def merge_detail_rows(raws, mappings):
     """明细级 CSV：按订单号分组，产出 (订单头, 明细行列表)。
 
@@ -216,33 +221,33 @@ def _build_order(source_type, raw, mappings, upload, stats=None, details=None):
     order = Order(
         source_type=source_type,
         source_upload=upload,
-        external_order_no=order_no,
-        sub_order_no=str(fields.get('sub_order_no', '')).strip(),
+        external_order_no=_fit(order_no, 100),
+        sub_order_no=_fit(fields.get('sub_order_no'), 100),
         direction=_infer_direction(fields, raw),
         order_date=to_date(fields.get('order_date')),
-        counterparty_raw_name=raw_name,
+        counterparty_raw_name=_fit(raw_name, 200),
         currency='CNY',
         total_amount=total,
         paid_amount=paid,
         goods_summary=str(fields.get('goods_summary', '')).strip(),
-        order_status=str(fields.get('order_status', '')).strip(),
-        payment_status=str(fields.get('payment_status', '')).strip(),
+        order_status=_fit(fields.get('order_status'), 30),
+        payment_status=_fit(fields.get('payment_status'), 30),
         # 归一扩展（0028）：平台原始 ID
-        platform_owner_id=str(fields.get('platform_owner_id', '')).strip(),
-        platform_customer_id=str(fields.get('platform_customer_id', '')).strip(),
+        platform_owner_id=_fit(fields.get('platform_owner_id'), 100),
+        platform_customer_id=_fit(fields.get('platform_customer_id'), 100),
         match_status='未匹配',
         # 店铺往来账：店铺与经营口径字段
-        shop_name=str(fields.get('shop_name', '')).strip() or raw_name,
+        shop_name=_fit(fields.get('shop_name') or raw_name, 200),
         goods_amount=to_decimal(fields.get('goods_amount')),
         discount_amount=to_decimal(fields.get('discount_amount')),
         refund_amount=to_decimal(fields.get('refund_amount')),
         cost_amount=to_decimal(fields.get('cost_amount')),
-        region=str(fields.get('region', '')).strip(),
+        region=_fit(fields.get('region'), 100),
     )
     # 原始业务员名（供人工/后续匹配参考）
     sp_raw = str(fields.get('salesperson_name', '')).strip()
     if sp_raw:
-        order.salesperson_raw = sp_raw
+        order.salesperson_raw = _fit(sp_raw, 50)
 
     # 商户：优先按映射的商户名查找/自动建（谨慎：仅在名称唯一时）
     merchant_name = str(fields.get('merchant_name', '')).strip()
@@ -305,7 +310,7 @@ def _build_order(source_type, raw, mappings, upload, stats=None, details=None):
 
     # 付款子行：订单内收款列
     pay_date = to_date(fields.get('payment_date')) or order.order_date
-    pay_ref = str(fields.get('payment_ref', '')).strip()
+    pay_ref = _fit(fields.get('payment_ref'), 100)
     if payment_amount != 0 or paid != 0:
         p = OrderPayment(
             order=order, pay_date=pay_date,
@@ -325,14 +330,14 @@ def _build_order(source_type, raw, mappings, upload, stats=None, details=None):
     for drow in details or []:
         df = extract_fields(drow, mappings)
         base = {
-            'detail_no': str(df.get('detail_no', '')).strip(),
-            'goods_id': str(df.get('detail_goods_id', '')).strip(),
-            'sku_id': str(df.get('detail_sku_id', '')).strip(),
-            'sku': str(df.get('detail_sku', '')).strip(),
-            'barcode': str(df.get('detail_barcode', '')).strip(),
-            'goods_name': str(df.get('detail_goods_name', '')).strip(),
-            'spec': str(df.get('detail_spec', '')).strip(),
-            'unit': str(df.get('detail_unit', '')).strip(),
+            'detail_no': _fit(df.get('detail_no'), 100),
+            'goods_id': _fit(df.get('detail_goods_id'), 100),
+            'sku_id': _fit(df.get('detail_sku_id'), 100),
+            'sku': _fit(df.get('detail_sku'), 100),
+            'barcode': _fit(df.get('detail_barcode'), 100),
+            'goods_name': _fit(df.get('detail_goods_name'), 255),
+            'spec': _fit(df.get('detail_spec'), 255),
+            'unit': _fit(df.get('detail_unit'), 20),
             'qty': to_decimal(df.get('detail_qty')),
             'unit_price': to_decimal(df.get('detail_unit_price')),
             'subtotal': to_decimal(df.get('detail_subtotal')),
@@ -341,7 +346,7 @@ def _build_order(source_type, raw, mappings, upload, stats=None, details=None):
             'paid_amount': to_decimal(df.get('detail_paid')),
             'refund_amount': to_decimal(df.get('detail_refund')),
             'refund_qty': to_decimal(df.get('detail_refund_qty')),
-            'owner_id': str(df.get('detail_owner_id', '')).strip(),
+            'owner_id': _fit(df.get('detail_owner_id'), 100),
             # 订单中心 xlsx：从该列解析每项单价/数量/小计
             'sales_title': str(drow.get('销售标题') or ''),
         }

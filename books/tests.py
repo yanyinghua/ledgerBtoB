@@ -3546,6 +3546,20 @@ class B2bRealCsvMappingTest(TestCase):
         self.assertEqual(dts[1].paid_amount, _Decimal('155.50'))
         self.assertEqual(dts[1].owner_id, 'OWNER1')
 
+    def test_long_dirty_field_is_truncated_not_rejected(self):
+        """真实汇总 CSV 的「支付方式」可能含超长脏文本，入库前按字段长度截断。"""
+        from books.imports.lakala import run_import_lakala as _run
+        header = '订单Id,客户名称,订单总额,订单实收款,支付方式,商品名'
+        row = ('LONG-1,测试店铺,10.00,10.00,'
+               + '货到付款' + 'X' * 60 + ',商品A')
+        content = (header + '\n' + row + '\n').encode('utf-8-sig')
+        up = _run('lakala_order', _NamedBytes2(content, 'dirty.csv'),
+                  User.objects.create_user('dirty_csv_user', password='x'))
+        self.assertEqual(up.status, 'success')
+        o = _Order.objects.get(external_order_no='LONG-1')
+        self.assertEqual(len(o.payment_status), 30)
+        self.assertTrue(o.payment_status.startswith('货到付款'))
+
     def test_web_import_lakala_accepts_csv(self):
         user = User.objects.create_superuser('csv_web_admin', 'csv@example.com', 'pw')
         self.client.force_login(user)
